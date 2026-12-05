@@ -34,7 +34,7 @@ import (
 
 	"github.com/pion/transport/v5/deadline"
 	"github.com/puzpuzpuz/xsync/v4"
-	libsync "github.com/xtaci/smux/internal/lib/sync"
+	libsync "github.com/xtaci/xlib-go/sync"
 )
 
 const (
