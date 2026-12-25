@@ -74,7 +74,7 @@ func VerifyConfig(config *Config) error {
 		return errors.New("unsupported protocol version")
 	}
 	if !config.KeepAliveDisabled {
-		if config.KeepAliveInterval == 0 {
+		if config.KeepAliveInterval <= 0 {
 			return errors.New("keep-alive interval must be positive")
 		}
 		if config.KeepAliveTimeout < config.KeepAliveInterval {

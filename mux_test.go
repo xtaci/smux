@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"math"
 	"testing"
+	"time"
 )
 
 type buffer struct {
@@ -141,6 +142,24 @@ func TestConfigMaxReceiveBufferUpperBound(t *testing.T) {
 	}
 	if _, err := Client(&bts, config); err == nil {
 		t.Fatal("client should reject excessive MaxReceiveBuffer")
+	}
+}
+
+func TestConfigNegativeKeepAliveInterval(t *testing.T) {
+	config := DefaultConfig()
+	config.KeepAliveInterval = -time.Second
+	if err := VerifyConfig(config); err == nil {
+		t.Fatal("VerifyConfig accepted a negative keep-alive interval")
+	}
+
+	// A session must not start: its keep-alive loop would panic in
+	// time.NewTicker.
+	var bts buffer
+	if _, err := Server(&bts, config); err == nil {
+		t.Fatal("server started with a negative keep-alive interval")
+	}
+	if _, err := Client(&bts, config); err == nil {
+		t.Fatal("client started with a negative keep-alive interval")
 	}
 }
 
