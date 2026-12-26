@@ -612,7 +612,7 @@ func (s *Session) timerLoop() {
 	for {
 		select {
 		case <-ping.C:
-			writeFrameInternal(s, newFrame(byte(s.config.Version), cmdNOP, 0), ping.C, CLSCTRL)
+			writeFrameInternal(s, newFrame(byte(s.config.Version), cmdNOP, 0), ping.C, nil, CLSCTRL)
 			s.notifyBucket() // Wake recvLoop in case it is waiting for capacity.
 		case <-timeout.C:
 			if s.active.CompareAndSwap(true, false) {
@@ -792,40 +792,49 @@ func (s *Session) writeControlFrame(f Frame) (n int, err error) {
 	timer := time.NewTimer(openCloseTimeout)
 	defer timer.Stop()
 
-	return writeFrameInternal(s, f, timer.C, CLSCTRL)
+	return writeFrameInternal(s, f, timer.C, nil, CLSCTRL)
 }
 
-// sendWriteRequest queues a frame before deadline, session shutdown, or a
-// connection write error.
-func sendWriteRequest[T any](s *Session, req writeRequest, deadline <-chan T) error {
+func resolveWriteError(s *Session, cancel <-chan struct{}) error {
+	if s.IsClosed() {
+		return io.ErrClosedPipe
+	}
+
+	select {
+	case <-cancel:
+		return io.ErrClosedPipe
+	default:
+	}
+
+	if s.writeClosed.Load() {
+		return s.writeErr
+	}
+
+	return ErrTimeout
+}
+
+func sendWriteRequest[T any](s *Session, req writeRequest, deadline <-chan T, cancel <-chan struct{}) error {
 	select {
 	case s.shaper <- req:
 		return nil
 	case <-s.done:
-		return io.ErrClosedPipe
 	case <-s.writeDone:
-		if s.IsClosed() {
-			return io.ErrClosedPipe
-		}
-
-		return s.writeErr
+	case <-cancel:
 	case <-deadline:
-		if s.IsClosed() {
-			return io.ErrClosedPipe
-		}
-
-		if s.writeClosed.Load() {
-			return s.writeErr
-		}
-
-		return ErrTimeout
 	}
+
+	return resolveWriteError(s, cancel)
 }
 
-// writeFrameInternal queues a frame and waits for its write result or deadline.
-func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLASSID) (n int, err error) {
+func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, cancel <-chan struct{}, class CLASSID) (n int, err error) {
 	if s.IsClosed() {
 		return 0, io.ErrClosedPipe
+	}
+
+	select {
+	case <-cancel:
+		return 0, io.ErrClosedPipe
+	default:
 	}
 
 	if s.writeClosed.Load() {
@@ -835,6 +844,12 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLA
 	if !s.activeCall.Add(1) {
 		if s.IsClosed() {
 			return 0, io.ErrClosedPipe
+		}
+
+		select {
+		case <-cancel:
+			return 0, io.ErrClosedPipe
+		default:
 		}
 
 		return 0, s.writeErr
@@ -853,6 +868,7 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLA
 			result: resultCh,
 		},
 		deadline,
+		cancel,
 	)
 	if err != nil {
 		goto recycle
@@ -864,20 +880,13 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLA
 		goto recycle
 	case <-s.done:
 	case <-s.writeDone:
+	case <-cancel:
 	case <-deadline:
-	}
-
-	if s.IsClosed() {
-		return 0, io.ErrClosedPipe
-	}
-
-	if s.writeClosed.Load() {
-		return 0, s.writeErr
 	}
 
 	// sendLoop may still deliver this request's result; keep the channel
 	// out of the pool to prevent another request from reusing it.
-	return 0, ErrTimeout
+	return 0, resolveWriteError(s, cancel)
 
 recycle:
 	resultChanPool.Put(resultCh)

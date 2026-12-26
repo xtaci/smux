@@ -284,7 +284,7 @@ func TestWriteFrameInternalShortWriteReturnsError(t *testing.T) {
 
 	frame := newFrame(byte(cfg.Version), cmdPSH, 1)
 	frame.data = []byte("payload")
-	n, err := writeFrameInternal[struct{}](sess, frame, nil, CLSDATA)
+	n, err := writeFrameInternal[struct{}](sess, frame, nil, nil, CLSDATA)
 	if err != io.ErrShortWrite {
 		t.Fatalf("writeFrameInternal error = %v; want %v", err, io.ErrShortWrite)
 	}
@@ -314,7 +314,7 @@ func TestWriteFrameInternalShortWriteFromWriteBuffersReturnsError(t *testing.T) 
 
 	frame := newFrame(byte(cfg.Version), cmdPSH, 1)
 	frame.data = []byte("payload")
-	n, err := writeFrameInternal[struct{}](sess, frame, nil, CLSDATA)
+	n, err := writeFrameInternal[struct{}](sess, frame, nil, nil, CLSDATA)
 	if err != io.ErrShortWrite {
 		t.Fatalf("writeFrameInternal error = %v; want %v", err, io.ErrShortWrite)
 	}
@@ -349,7 +349,7 @@ func TestWriteFrameInternalWriteBuffersErrorPreserved(t *testing.T) {
 
 	frame := newFrame(byte(cfg.Version), cmdPSH, 1)
 	frame.data = []byte("payload")
-	if _, err := writeFrameInternal[struct{}](sess, frame, nil, CLSDATA); err != wantErr {
+	if _, err := writeFrameInternal[struct{}](sess, frame, nil, nil, CLSDATA); err != wantErr {
 		t.Fatalf("writeFrameInternal error = %v; want %v", err, wantErr)
 	}
 }
@@ -1208,4 +1208,217 @@ func TestStreamCloseUnblocksV2SendWindowUpdate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWriteFrameInternalCancelPrecedenceOverDeadline(t *testing.T) {
+	newMinimalSession := func(shaper chan writeRequest) *Session {
+		return &Session{
+			config:     DefaultConfig(),
+			done:       make(chan struct{}),
+			writeDone:  make(chan struct{}),
+			shaper:     shaper,
+			activeCall: libsync.NewQuit(),
+		}
+	}
+
+	frame := newFrame(1, cmdPSH, 1)
+	frame.data = []byte("payload")
+
+	t.Run("entry", func(t *testing.T) {
+		sess := newMinimalSession(nil)
+		cancel := make(chan struct{})
+		deadline := make(chan struct{})
+		close(cancel)
+		close(deadline)
+
+		for range 100 {
+			if _, err := writeFrameInternal(sess, frame, deadline, cancel, CLSDATA); err != io.ErrClosedPipe {
+				t.Fatalf("writeFrameInternal error = %v; want %v", err, io.ErrClosedPipe)
+			}
+		}
+	})
+
+	t.Run("sendWriteRequest", func(t *testing.T) {
+		sess := newMinimalSession(nil)
+		cancel := make(chan struct{})
+		deadline := make(chan struct{})
+		close(cancel)
+		close(deadline)
+
+		req := writeRequest{
+			class:  CLSDATA,
+			frame:  frame,
+			result: make(chan writeResult, 1),
+		}
+		for range 100 {
+			if err := sendWriteRequest(sess, req, deadline, cancel); err != io.ErrClosedPipe {
+				t.Fatalf("sendWriteRequest error = %v; want %v", err, io.ErrClosedPipe)
+			}
+		}
+	})
+
+	t.Run("postEnqueue", func(t *testing.T) {
+		for range 50 {
+			shaper := make(chan writeRequest)
+			sess := newMinimalSession(shaper)
+			cancel := make(chan struct{})
+			deadline := make(chan struct{})
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := writeFrameInternal(sess, frame, deadline, cancel, CLSDATA)
+				done <- err
+			}()
+
+			req := <-shaper
+			close(cancel)
+			close(deadline)
+
+			if err := <-done; err != io.ErrClosedPipe {
+				t.Fatalf("writeFrameInternal post-enqueue error = %v; want %v", err, io.ErrClosedPipe)
+			}
+			req.result <- writeResult{n: len(frame.data)}
+		}
+	})
+}
+
+func TestSendWindowUpdatePreservesSessionWriteErrClosedPipe(t *testing.T) {
+	t.Run("openStream", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Version = 2
+		sess := &Session{
+			config:       cfg,
+			streams:      xsync.NewMap[uint32, *stream](),
+			readDone:     make(chan struct{}),
+			writeDone:    make(chan struct{}),
+			bucketNotify: make(chan struct{}, 1),
+			done:         make(chan struct{}),
+			activeCall:   libsync.NewQuit(),
+			writeErr:     io.ErrClosedPipe,
+		}
+		sess.writeClosed.Store(true)
+		close(sess.writeDone)
+
+		st := newStream(1, cfg.MaxFrameSize, sess)
+		if err := st.sendWindowUpdate(1); err != io.ErrClosedPipe {
+			t.Fatalf("sendWindowUpdate error = %v; want %v", err, io.ErrClosedPipe)
+		}
+	})
+
+	t.Run("halfCloseRaceWithSessionWriteErr", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			writeErr error
+		}{
+			{name: "closedPipe", writeErr: io.ErrClosedPipe},
+			{name: "customErr", writeErr: errors.New("broken pipe")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.Version = 2
+				shaper := make(chan writeRequest)
+				sess := &Session{
+					config:       cfg,
+					streams:      xsync.NewMap[uint32, *stream](),
+					readDone:     make(chan struct{}),
+					writeDone:    make(chan struct{}),
+					bucketNotify: make(chan struct{}, 1),
+					shaper:       shaper,
+					done:         make(chan struct{}),
+					activeCall:   libsync.NewQuit(),
+				}
+				st := newStream(1, cfg.MaxFrameSize, sess)
+				sess.streams.Store(st.id, st)
+				buf := malloc(4)
+				copy(*buf, "data")
+				st.pushBytes(buf)
+
+				errCh := make(chan error, 1)
+				go func() {
+					errCh <- st.sendWindowUpdate(1)
+				}()
+
+				req := <-shaper
+				st.fin()
+				if !st.isWriteClosed.Swap(true) {
+					close(st.writeDone)
+				}
+				sess.writeErr = tc.writeErr
+				sess.writeClosed.Store(true)
+				close(sess.writeDone)
+				st.tryHalfCloseCleanup()
+
+				if err := <-errCh; err != tc.writeErr {
+					t.Fatalf("sendWindowUpdate error = %v; want %v", err, tc.writeErr)
+				}
+				req.result <- writeResult{err: tc.writeErr}
+			})
+		}
+	})
+
+	t.Run("normalHalfCloseReturnsNil", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Version = 2
+		sess := &Session{
+			config:       cfg,
+			streams:      xsync.NewMap[uint32, *stream](),
+			readDone:     make(chan struct{}),
+			writeDone:    make(chan struct{}),
+			bucketNotify: make(chan struct{}, 1),
+			done:         make(chan struct{}),
+			activeCall:   libsync.NewQuit(),
+		}
+		st := newStream(1, cfg.MaxFrameSize, sess)
+		sess.streams.Store(st.id, st)
+		buf := malloc(4)
+		copy(*buf, "data")
+		st.pushBytes(buf)
+		st.fin()
+		if !st.isWriteClosed.Swap(true) {
+			close(st.writeDone)
+		}
+		st.tryHalfCloseCleanup()
+
+		if err := st.sendWindowUpdate(1); err != nil {
+			t.Fatalf("sendWindowUpdate after normal half-close error = %v; want nil", err)
+		}
+	})
+
+	t.Run("normalHalfCloseRaceReturnsNil", func(t *testing.T) {
+		cfg := DefaultConfig()
+		cfg.Version = 2
+		shaper := make(chan writeRequest)
+		sess := &Session{
+			config:       cfg,
+			streams:      xsync.NewMap[uint32, *stream](),
+			readDone:     make(chan struct{}),
+			writeDone:    make(chan struct{}),
+			bucketNotify: make(chan struct{}, 1),
+			shaper:       shaper,
+			done:         make(chan struct{}),
+			activeCall:   libsync.NewQuit(),
+		}
+		st := newStream(1, cfg.MaxFrameSize, sess)
+		sess.streams.Store(st.id, st)
+		buf := malloc(4)
+		copy(*buf, "data")
+		st.pushBytes(buf)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- st.sendWindowUpdate(1)
+		}()
+
+		req := <-shaper
+		st.fin()
+		if !st.isWriteClosed.Swap(true) {
+			close(st.writeDone)
+		}
+		st.tryHalfCloseCleanup()
+
+		if err := <-errCh; err != nil {
+			t.Fatalf("sendWindowUpdate racing with normal half-close error = %v; want nil", err)
+		}
+		req.result <- writeResult{}
+	})
 }

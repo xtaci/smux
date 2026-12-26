@@ -913,7 +913,7 @@ func TestWriteFrameInternal(t *testing.T) {
 		timer := time.NewTimer(session.config.KeepAliveTimeout)
 		defer timer.Stop()
 
-		writeFrameInternal(session, f, timer.C, CLSDATA)
+		writeFrameInternal(session, f, timer.C, nil, CLSDATA)
 	}
 
 	// random cmds
@@ -929,14 +929,14 @@ func TestWriteFrameInternal(t *testing.T) {
 		timer := time.NewTimer(session.config.KeepAliveTimeout)
 		defer timer.Stop()
 
-		writeFrameInternal(session, f, timer.C, CLSDATA)
+		writeFrameInternal(session, f, timer.C, nil, CLSDATA)
 	}
 	//deadline occur
 	{
 		c := make(chan time.Time)
 		close(c)
 		f := newFrame(1, allcmds[rand.Int()%len(allcmds)], rand.Uint32())
-		_, err := writeFrameInternal(session, f, c, CLSDATA)
+		_, err := writeFrameInternal(session, f, c, nil, CLSDATA)
 		if !strings.Contains(err.Error(), "timeout") {
 			t.Fatal("write frame with deadline failed", err)
 		}
@@ -961,7 +961,7 @@ func TestWriteFrameInternal(t *testing.T) {
 			time.Sleep(time.Second)
 			close(c)
 		}()
-		_, err = writeFrameInternal(session, f, c, CLSDATA)
+		_, err = writeFrameInternal(session, f, c, nil, CLSDATA)
 		if !strings.Contains(err.Error(), "closed pipe") {
 			t.Fatal("write frame with to closed conn failed", err)
 		}
