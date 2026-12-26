@@ -319,6 +319,34 @@ func TestShaperQueue_MultiStreamRemoval(t *testing.T) {
 	}
 }
 
+// TestShaperQueue_NoStarvation verifies that a stream with several queued requests
+// gets its turn while other streams stay busy, each with one request at a time.
+func TestShaperQueue_NoStarvation(t *testing.T) {
+	const quiet, busy = 1, 4
+	sq := NewShaperQueue()
+	push := func(sid uint32) { sq.Push(writeRequest{frame: Frame{sid: sid}}) }
+	push(quiet)
+	push(quiet)
+	for i := uint32(1); i <= busy; i++ {
+		push(quiet + i)
+	}
+
+	for pops, sent := 1, 0; sent < 2; pops++ {
+		req, ok := sq.Pop()
+		if !ok {
+			t.Fatal("queue is empty")
+		}
+		if req.frame.sid == quiet {
+			sent++
+		} else {
+			push(req.frame.sid) // the next Write of a busy stream
+		}
+		if pops > 2*(busy+1) {
+			t.Fatalf("stream sent %d of 2 requests after %d pops", sent, pops)
+		}
+	}
+}
+
 func TestShaperHeap_MemoryLeak(t *testing.T) {
 	h := &shaperHeap{}
 	heap.Init(h)
