@@ -38,9 +38,12 @@ import (
 )
 
 const (
-	defaultAcceptBacklog = 1024
-	maxShaperSize        = 1024
-	openCloseTimeout     = 30 * time.Second // Timeout for opening/closing streams
+	defaultAcceptBacklog  = 1024
+	maxShaperSize         = 1024
+	minWritePayloadBudget = 65536
+	maxWritePayloadBudget = 8 << 20
+	maxWritePayloadFrames = maxShaperSize / 2
+	openCloseTimeout      = 30 * time.Second // Timeout for opening/closing streams
 )
 
 // resultChanPool reduces allocation of result channels
@@ -90,7 +93,154 @@ type writeRequest struct {
 	seq    uint32
 	result chan writeResult
 	buf    *[]byte
+	budget int
 	cancel <-chan struct{}
+}
+
+type writeBudgetWaiter struct {
+	need    int
+	ready   chan struct{}
+	prev    *writeBudgetWaiter
+	next    *writeBudgetWaiter
+	granted bool
+}
+
+type writeBudget struct {
+	mu          sync.Mutex
+	limitBytes  int
+	limitFrames int
+	usedBytes   int
+	usedFrames  int
+	head        *writeBudgetWaiter
+	tail        *writeBudgetWaiter
+}
+
+func newWriteBudget(config *Config) *writeBudget {
+	recvBuf := 0
+	if config != nil {
+		recvBuf = config.MaxReceiveBuffer
+	}
+	if recvBuf <= 0 {
+		recvBuf = DefaultConfig().MaxReceiveBuffer
+	}
+	return &writeBudget{
+		limitBytes:  min(max(recvBuf, minWritePayloadBudget), maxWritePayloadBudget),
+		limitFrames: maxWritePayloadFrames,
+	}
+}
+
+func (w *writeBudget) canGrantLocked(need int) bool {
+	return w.usedFrames < w.limitFrames && (w.usedBytes+need <= w.limitBytes || w.usedBytes == 0)
+}
+
+func (w *writeBudget) appendLocked(waiter *writeBudgetWaiter) {
+	waiter.prev = w.tail
+	waiter.next = nil
+	if w.tail != nil {
+		w.tail.next = waiter
+	} else {
+		w.head = waiter
+	}
+	w.tail = waiter
+}
+
+func (w *writeBudget) removeLocked(waiter *writeBudgetWaiter) {
+	if waiter.prev != nil {
+		waiter.prev.next = waiter.next
+	} else {
+		w.head = waiter.next
+	}
+	if waiter.next != nil {
+		waiter.next.prev = waiter.prev
+	} else {
+		w.tail = waiter.prev
+	}
+	waiter.prev = nil
+	waiter.next = nil
+}
+
+func (w *writeBudget) wakeHeadLocked() {
+	for w.head != nil && w.canGrantLocked(w.head.need) {
+		waiter := w.head
+		w.removeLocked(waiter)
+		w.usedBytes += waiter.need
+		w.usedFrames++
+		waiter.granted = true
+		close(waiter.ready)
+	}
+}
+
+func (w *writeBudget) release(n int) {
+	if w == nil || n <= 0 {
+		return
+	}
+	w.mu.Lock()
+	w.usedBytes -= n
+	w.usedFrames--
+	w.wakeHeadLocked()
+	w.mu.Unlock()
+}
+
+func acquireWriteBudget[T any](s *Session, need int, deadline <-chan T, cancel <-chan struct{}) error {
+	w := s.writeBudget
+	if w == nil || need <= 0 {
+		return nil
+	}
+
+	w.mu.Lock()
+	if err := writeTerminalError(s, cancel); err != nil {
+		w.mu.Unlock()
+		return err
+	}
+	select {
+	case <-deadline:
+		w.mu.Unlock()
+		return resolveWriteError(s, cancel)
+	default:
+	}
+	if w.head == nil && w.canGrantLocked(need) {
+		w.usedBytes += need
+		w.usedFrames++
+		w.mu.Unlock()
+		return nil
+	}
+
+	waiter := &writeBudgetWaiter{
+		need:  need,
+		ready: make(chan struct{}),
+	}
+	w.appendLocked(waiter)
+	w.mu.Unlock()
+
+	select {
+	case <-waiter.ready:
+		if err := writeTerminalError(s, cancel); err != nil {
+			w.release(need)
+			return err
+		}
+		select {
+		case <-deadline:
+			w.release(need)
+			return resolveWriteError(s, cancel)
+		default:
+		}
+		return nil
+	case <-s.done:
+	case <-s.writeDone:
+	case <-cancel:
+	case <-deadline:
+	}
+
+	w.mu.Lock()
+	if waiter.granted {
+		w.mu.Unlock()
+		w.release(need)
+		return resolveWriteError(s, cancel)
+	}
+	w.removeLocked(waiter)
+	w.wakeHeadLocked()
+	w.mu.Unlock()
+	return resolveWriteError(s, cancel)
 }
 
 // writeResult records the payload bytes written and any resulting error.
@@ -125,8 +275,9 @@ type Session struct {
 	acceptCh       chan *stream
 	acceptDeadline *deadline.Deadline // deadline for Accept()
 
-	activeCall     *libsync.Quit     // tracks in-flight write requests during shutdown
-	requestID      atomic.Uint32     // Monotonic increasing write request ID
+	activeCall     *libsync.Quit // tracks in-flight write requests during shutdown
+	requestID      atomic.Uint32 // Monotonic increasing write request ID
+	writeBudget    *writeBudget
 	shaper         chan writeRequest // a shaper for writing
 	sq             *shaperQueue
 	shaperDone     chan struct{}
@@ -145,6 +296,7 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 	s.bucket.Store(int32(config.MaxReceiveBuffer))
 	s.bucketNotify = make(chan struct{}, 1)
 	s.activeCall = libsync.NewQuit()
+	s.writeBudget = newWriteBudget(config)
 	s.shaper = make(chan writeRequest, maxShaperSize)
 	s.readDone = make(chan struct{})
 	s.writeDone = make(chan struct{})
@@ -678,6 +830,17 @@ SHAPER_LOOP:
 	close(s.shaperDone)
 }
 
+func (s *Session) releaseWritePayload(req *writeRequest) {
+	if req.buf != nil {
+		free(req.buf)
+		req.buf = nil
+	}
+	if req.budget > 0 {
+		s.writeBudget.release(req.budget)
+		req.budget = 0
+	}
+}
+
 // discardPendingWrites returns writeResult channels to the pool after discarding pending write requests.
 // It is called only after activeCall.Wait, when no in-flight writeFrameInternal
 // call can still receive a result from these requests.
@@ -685,9 +848,7 @@ func (s *Session) discardPendingWrites() {
 	for {
 		select {
 		case req := <-s.shaper:
-			if req.buf != nil {
-				free(req.buf)
-			}
+			s.releaseWritePayload(&req)
 			resultChanPool.Put(req.result)
 		default:
 			goto drain_queue
@@ -701,9 +862,7 @@ drain_queue:
 			return
 		}
 
-		if req.buf != nil {
-			free(req.buf)
-		}
+		s.releaseWritePayload(&req)
 		resultChanPool.Put(req.result)
 	}
 }
@@ -759,9 +918,7 @@ EVENT_LOOP:
 
 				select {
 				case <-request.cancel:
-					if request.buf != nil {
-						free(request.buf)
-					}
+					s.releaseWritePayload(&request)
 					continue
 				default:
 				}
@@ -782,9 +939,7 @@ EVENT_LOOP:
 					copy(buf[headerSize:], request.frame.data)
 					n, err = s.conn.Write(buf[:headerSize+payloadLen])
 				}
-				if request.buf != nil {
-					free(request.buf)
-				}
+				s.releaseWritePayload(&request)
 				if err == nil && n != headerSize+payloadLen {
 					err = io.ErrShortWrite
 				}
@@ -857,18 +1012,37 @@ func sendWriteRequest[T any](s *Session, req writeRequest, deadline <-chan T, ca
 }
 
 func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, cancel <-chan struct{}, class CLASSID) (n int, err error) {
+	n, _, err = writeFrameEnqueued(s, f, deadline, cancel, class)
+	return n, err
+}
+
+func writeFrameEnqueued[T any](s *Session, f Frame, deadline <-chan T, cancel <-chan struct{}, class CLASSID) (n int, enqueued bool, err error) {
 	if err := writeTerminalError(s, cancel); err != nil {
-		return 0, err
+		return 0, false, err
+	}
+	select {
+	case <-deadline:
+		return 0, false, resolveWriteError(s, cancel)
+	default:
 	}
 
 	if !s.activeCall.Add(1) {
 		if err := writeTerminalError(s, cancel); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 
-		return 0, s.writeErr
+		return 0, false, s.writeErr
 	}
 	defer s.activeCall.Done()
+
+	budget := 0
+	if len(f.data) > 0 && class == CLSDATA && s.writeBudget != nil {
+		need := payloadAllocSize(len(f.data))
+		if err := acquireWriteBudget(s, need, deadline, cancel); err != nil {
+			return 0, false, err
+		}
+		budget = need
+	}
 
 	var pbuf *[]byte
 	if len(f.data) > 0 {
@@ -886,29 +1060,29 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, cancel <-
 	// Reuse a result channel to avoid allocating one for every frame.
 	resultCh := resultChanPool.Get().(chan writeResult)
 
-	err = sendWriteRequest(
-		s,
-		writeRequest{
-			class:  class,
-			frame:  f,
-			seq:    s.requestID.Add(1),
-			result: resultCh,
-			buf:    pbuf,
-			cancel: cancel,
-		},
-		deadline,
-		cancel,
-	)
+	req := writeRequest{
+		class:  class,
+		frame:  f,
+		seq:    s.requestID.Add(1),
+		result: resultCh,
+		buf:    pbuf,
+		budget: budget,
+		cancel: cancel,
+	}
+
+	err = sendWriteRequest(s, req, deadline, cancel)
 	if err != nil {
-		if pbuf != nil {
-			free(pbuf)
-		}
+		s.releaseWritePayload(&req)
 		goto recycle
 	}
+	enqueued = true
 
 	select {
 	case result := <-resultCh:
 		n, err = result.n, result.err
+		if terr := writeTerminalError(s, cancel); terr != nil {
+			err = terr
+		}
 		goto recycle
 	case <-s.done:
 	case <-s.writeDone:
@@ -916,9 +1090,19 @@ func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, cancel <-
 	case <-deadline:
 	}
 
+	select {
+	case result := <-resultCh:
+		n, err = result.n, result.err
+		if terr := writeTerminalError(s, cancel); terr != nil {
+			err = terr
+		}
+		goto recycle
+	default:
+	}
+
 	// sendLoop may still deliver this request's result; keep the channel
 	// out of the pool to prevent another request from reusing it.
-	return 0, resolveWriteError(s, cancel)
+	return 0, true, resolveWriteError(s, cancel)
 
 recycle:
 	resultChanPool.Put(resultCh)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1706,5 +1707,1056 @@ func TestStreamCloseAfterNormalHalfCloseUnblocksV2SendWindowUpdate(t *testing.T)
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("Read remained blocked in sendWindowUpdate after Stream.Close")
+	}
+}
+
+func TestStalledWritesBoundRetainedPayloadMemory(t *testing.T) {
+	const (
+		frameSize = 32768
+		writers   = 512
+	)
+
+	cfg := DefaultConfig()
+	cfg.Version = 1
+	cfg.MaxFrameSize = frameSize
+	cfg.MaxReceiveBuffer = 256 << 10
+	cfg.MaxStreamBuffer = 256 << 10
+	cfg.KeepAliveDisabled = true
+
+	clientConn, serverConn := net.Pipe()
+	gate := newGateWriteConn(clientConn)
+
+	clientSess, err := Client(gate, cfg)
+	if err != nil {
+		clientConn.Close()
+		serverConn.Close()
+		t.Fatal(err)
+	}
+	serverSess, err := Server(serverConn, cfg)
+	if err != nil {
+		clientSess.Close()
+		serverConn.Close()
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		clientSess.Close()
+		gate.UnblockWrites()
+		serverSess.Close()
+		wg.Wait()
+	})
+
+	cs, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss, err := serverSess.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(io.Discard, ss)
+	}()
+
+	started := gate.BlockWrites()
+	sharedBuf := bytes.Repeat([]byte("ORIGINAL"), frameSize/len("ORIGINAL"))
+
+	runtime.GC()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	writeErrs := make(chan error, writers)
+	for range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := cs.Write(sharedBuf)
+			writeErrs <- err
+		}()
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sendLoop did not enter blocked Write")
+	}
+
+	wantWritten := uint32(writers * frameSize)
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for cs.numWritten.Load() != wantWritten {
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("numWritten = %d; want %d", cs.numWritten.Load(), wantWritten)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	var delta uint64
+	if after.HeapAlloc > before.HeapAlloc {
+		delta = after.HeapAlloc - before.HeapAlloc
+	}
+	if delta > 4<<20 {
+		t.Fatalf("stalled writes retained %d bytes above baseline (before=%d, after=%d); want <= %d",
+			delta, before.HeapAlloc, after.HeapAlloc, 4<<20)
+	}
+
+	closeErrCh := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		closeErrCh <- cs.Close()
+	}()
+
+	select {
+	case <-cs.GetDieCh():
+	case <-time.After(time.Second):
+		t.Fatal("Stream.Close did not close stream done channel")
+	}
+
+	unblockTimer := time.NewTimer(2 * time.Second)
+	defer unblockTimer.Stop()
+	for i := range writers {
+		select {
+		case err := <-writeErrs:
+			if err != io.ErrClosedPipe {
+				t.Fatalf("writer %d error = %v; want %v", i, err, io.ErrClosedPipe)
+			}
+		case <-unblockTimer.C:
+			t.Fatalf("timed out waiting for writer %d to unblock after Stream.Close", i)
+		}
+	}
+
+	for i := range sharedBuf {
+		sharedBuf[i] = 'X'
+	}
+
+	gate.UnblockWrites()
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("Stream.Close error = %v; want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stream.Close did not finish after conn unblocked")
+	}
+
+	cs2, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream after unblock failed: %v", err)
+	}
+	ss2, err := serverSess.AcceptStream()
+	if err != nil {
+		t.Fatalf("AcceptStream after unblock failed: %v", err)
+	}
+	defer cs2.Close()
+	defer ss2.Close()
+
+	msg := []byte("session healthy after stalled stream close")
+	if n, err := cs2.Write(msg); err != nil || n != len(msg) {
+		t.Fatalf("cs2.Write = (%d, %v); want (%d, nil)", n, err, len(msg))
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(ss2, got); err != nil {
+		t.Fatalf("ss2.ReadFull failed: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("ss2 received %q; want %q", got, msg)
+	}
+}
+
+type pshQuotaGateConn struct {
+	net.Conn
+	mu           sync.Mutex
+	pshCount     int
+	gate1Started chan struct{}
+	gate1        chan struct{}
+	gate2Started chan struct{}
+	gate2        chan struct{}
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+	gate1Once    sync.Once
+	gate2Once    sync.Once
+}
+
+func newPSHQuotaGateConn(c net.Conn) *pshQuotaGateConn {
+	return &pshQuotaGateConn{
+		Conn:         c,
+		gate1Started: make(chan struct{}, 1),
+		gate1:        make(chan struct{}),
+		gate2Started: make(chan struct{}, 1),
+		gate2:        make(chan struct{}),
+		closedCh:     make(chan struct{}),
+	}
+}
+
+func (c *pshQuotaGateConn) ReleaseGate1() {
+	c.gate1Once.Do(func() { close(c.gate1) })
+}
+
+func (c *pshQuotaGateConn) ReleaseGate2() {
+	c.gate2Once.Do(func() { close(c.gate2) })
+}
+
+func (c *pshQuotaGateConn) Write(p []byte) (int, error) {
+	if len(p) >= 2 && p[1] == cmdPSH {
+		c.mu.Lock()
+		c.pshCount++
+		n := c.pshCount
+		c.mu.Unlock()
+
+		switch n {
+		case 1:
+			select {
+			case c.gate1Started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-c.gate1:
+			case <-c.closedCh:
+				return 0, io.ErrClosedPipe
+			}
+		case 5:
+			select {
+			case c.gate2Started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-c.gate2:
+			case <-c.closedCh:
+				return 0, io.ErrClosedPipe
+			}
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *pshQuotaGateConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return c.Conn.Close()
+}
+
+func TestStalledDataWritesPreserveControlFrameProgress(t *testing.T) {
+	const (
+		frameSize   = 32768
+		numDataStrm = 32
+	)
+
+	cfg := DefaultConfig()
+	cfg.Version = 2
+	cfg.MaxFrameSize = frameSize
+	cfg.MaxReceiveBuffer = 128 << 10
+	cfg.MaxStreamBuffer = 128 << 10
+	cfg.KeepAliveDisabled = true
+
+	clientConn, serverConn := net.Pipe()
+	gate := newPSHQuotaGateConn(clientConn)
+
+	clientSess, err := Client(gate, cfg)
+	if err != nil {
+		clientConn.Close()
+		serverConn.Close()
+		t.Fatal(err)
+	}
+	serverSess, err := Server(serverConn, cfg)
+	if err != nil {
+		clientSess.Close()
+		serverConn.Close()
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		gate.ReleaseGate1()
+		gate.ReleaseGate2()
+		clientSess.Close()
+		serverSess.Close()
+		wg.Wait()
+	})
+
+	dataStreams := make([]*Stream, numDataStrm)
+	serverDataStreams := make([]*Stream, numDataStrm)
+	for i := range numDataStrm {
+		cs, err := clientSess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss, err := serverSess.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		dataStreams[i] = cs
+		serverDataStreams[i] = ss
+		wg.Add(1)
+		go func(s *Stream) {
+			defer wg.Done()
+			_, _ = io.Copy(io.Discard, s)
+		}(ss)
+	}
+
+	readerClient, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	readerServer, err := serverSess.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readerMsg := []byte("trigger-v2-upd")
+	if _, err := readerServer.Write(readerMsg); err != nil {
+		t.Fatal(err)
+	}
+	waitBufDeadline := time.Now().Add(time.Second)
+	for {
+		readerClient.bufferLock.Lock()
+		buffered := readerClient.bufferRing.len()
+		readerClient.bufferLock.Unlock()
+		if buffered > 0 {
+			break
+		}
+		if time.Now().After(waitBufDeadline) {
+			t.Fatal("timed out waiting for readerClient to buffer server payload")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	shared32KiB := bytes.Repeat([]byte("D"), frameSize)
+	dataWriteErrs := make([]chan error, numDataStrm)
+	var completedWrites atomic.Int32
+	startDataWriter := func(idx int) {
+		ch := make(chan error, 1)
+		dataWriteErrs[idx] = ch
+		wg.Add(1)
+		go func(s *Stream, errCh chan error) {
+			defer wg.Done()
+			_, err := s.Write(shared32KiB)
+			completedWrites.Add(1)
+			errCh <- err
+		}(dataStreams[idx], ch)
+	}
+
+	for i := range numDataStrm - 1 {
+		startDataWriter(i)
+	}
+
+	select {
+	case <-gate.gate1Started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for 1st cmdPSH at gate1")
+	}
+
+	waitWritersDeadline := time.Now().Add(time.Second)
+	for i := range numDataStrm - 1 {
+		for dataStreams[i].numWritten.Load() < frameSize {
+			if time.Now().After(waitWritersDeadline) {
+				t.Fatalf("data stream %d did not enter writeV2", i)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	startDataWriter(numDataStrm - 1)
+	for dataStreams[numDataStrm-1].numWritten.Load() < frameSize {
+		if time.Now().After(waitWritersDeadline) {
+			t.Fatalf("data stream %d did not enter writeV2", numDataStrm-1)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(10 * time.Millisecond)
+
+	sqBeforeCtrl := clientSess.sq.Len()
+
+	type openOutcome struct {
+		stream *Stream
+		err    error
+	}
+	openCh := make(chan openOutcome, 1)
+	acceptCh := make(chan openOutcome, 1)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		s, err := clientSess.OpenStream()
+		openCh <- openOutcome{stream: s, err: err}
+	}()
+	go func() {
+		defer wg.Done()
+		s, err := serverSess.AcceptStream()
+		acceptCh <- openOutcome{stream: s, err: err}
+	}()
+
+	type readOutcome struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan readOutcome, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, len(readerMsg))
+		n, err := readerClient.Read(buf)
+		readCh <- readOutcome{data: buf[:n], err: err}
+	}()
+
+	waitCtrlDeadline := time.Now().Add(time.Second)
+	for clientSess.sq.Len() < sqBeforeCtrl+2 {
+		if time.Now().After(waitCtrlDeadline) {
+			t.Fatalf("control frames did not enter shaper queue: sq.Len()=%d, want >=%d",
+				clientSess.sq.Len(), sqBeforeCtrl+2)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	gate.ReleaseGate1()
+
+	var openedClient, openedServer *Stream
+	select {
+	case res := <-openCh:
+		if res.err != nil {
+			t.Fatalf("OpenStream failed behind stalled data writes: %v", res.err)
+		}
+		openedClient = res.stream
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("OpenStream blocked behind stalled CLSDATA writes")
+	}
+
+	select {
+	case res := <-acceptCh:
+		if res.err != nil {
+			t.Fatalf("AcceptStream failed: %v", res.err)
+		}
+		openedServer = res.stream
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("AcceptStream did not receive cmdSYN")
+	}
+
+	select {
+	case res := <-readCh:
+		if res.err != nil {
+			t.Fatalf("readerClient.Read (v2 cmdUPD) failed: %v", res.err)
+		}
+		if !bytes.Equal(res.data, readerMsg) {
+			t.Fatalf("readerClient.Read = %q; want %q", res.data, readerMsg)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("readerClient.Read (v2 cmdUPD) blocked behind stalled CLSDATA writes")
+	}
+
+	select {
+	case <-gate.gate2Started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for 5th cmdPSH to hit gate2")
+	}
+
+	if blocked := numDataStrm - int(completedWrites.Load()); blocked < 28 {
+		t.Fatalf("blocked data writes = %d; want >= 28", blocked)
+	}
+
+	close31ErrCh := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		close31ErrCh <- dataStreams[numDataStrm-1].Close()
+	}()
+
+	select {
+	case err := <-dataWriteErrs[numDataStrm-1]:
+		if err != io.ErrClosedPipe {
+			t.Fatalf("closed budget-blocked stream Write error = %v; want %v", err, io.ErrClosedPipe)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("budget-blocked Write did not unblock on Stream.Close")
+	}
+
+	gate.ReleaseGate2()
+
+	select {
+	case err := <-close31ErrCh:
+		if err != nil {
+			t.Fatalf("dataStreams[31].Close() error = %v; want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dataStreams[31].Close() did not complete after releasing gate2")
+	}
+
+	for i := range numDataStrm - 1 {
+		select {
+		case err := <-dataWriteErrs[i]:
+			if err != nil {
+				t.Fatalf("dataStreams[%d].Write error = %v; want nil", i, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("dataStreams[%d].Write did not complete after releasing gate2", i)
+		}
+	}
+
+	_ = openedClient.Close()
+	_ = openedServer.Close()
+	_ = readerClient.Close()
+	_ = readerServer.Close()
+	for i := range numDataStrm - 1 {
+		_ = dataStreams[i].Close()
+		_ = serverDataStreams[i].Close()
+	}
+	_ = serverDataStreams[numDataStrm-1].Close()
+}
+
+type resultCancelRaceConn struct {
+	net.Conn
+	pshWritten     chan struct{}
+	releasePSH     chan struct{}
+	triggerClose   chan struct{}
+	releaseBarrier chan struct{}
+	closedCh       chan struct{}
+	closeOnce      sync.Once
+	pshOnce        sync.Once
+	barrierOnce    sync.Once
+}
+
+func newResultCancelRaceConn(c net.Conn) *resultCancelRaceConn {
+	return &resultCancelRaceConn{
+		Conn:           c,
+		pshWritten:     make(chan struct{}, 1),
+		releasePSH:     make(chan struct{}),
+		triggerClose:   make(chan struct{}, 1),
+		releaseBarrier: make(chan struct{}),
+		closedCh:       make(chan struct{}),
+	}
+}
+
+func (c *resultCancelRaceConn) ReleasePSH() {
+	c.pshOnce.Do(func() { close(c.releasePSH) })
+}
+
+func (c *resultCancelRaceConn) ReleaseBarrier() {
+	c.barrierOnce.Do(func() { close(c.releaseBarrier) })
+}
+
+func (c *resultCancelRaceConn) Write(p []byte) (int, error) {
+	if len(p) >= 2 && p[1] == cmdPSH {
+		n, err := c.Conn.Write(p)
+		if err != nil {
+			return n, err
+		}
+		select {
+		case c.pshWritten <- struct{}{}:
+		default:
+		}
+		select {
+		case <-c.releasePSH:
+		case <-c.closedCh:
+			return 0, io.ErrClosedPipe
+		}
+		return n, nil
+	}
+	if len(p) >= 2 && p[1] == cmdNOP {
+		select {
+		case c.triggerClose <- struct{}{}:
+		default:
+		}
+		select {
+		case <-c.releaseBarrier:
+		case <-c.closedCh:
+			return 0, io.ErrClosedPipe
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *resultCancelRaceConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closedCh) })
+	return c.Conn.Close()
+}
+
+func TestWriteFrameInternalResultAndCancelRace(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+		shaper := make(chan writeRequest)
+		sess := &Session{
+			config:     DefaultConfig(),
+			done:       make(chan struct{}),
+			writeDone:  make(chan struct{}),
+			shaper:     shaper,
+			activeCall: libsync.NewQuit(),
+		}
+
+		frame := newFrame(1, cmdPSH, 1)
+		frame.data = []byte("payload")
+		deadline := make(chan struct{})
+		cancel := make(chan struct{})
+
+		resCh := make(chan writeResult, 1)
+		go func() {
+			n, err := writeFrameInternal(sess, frame, deadline, cancel, CLSDATA)
+			resCh <- writeResult{n: n, err: err}
+		}()
+
+		req := <-shaper
+		runtime.Gosched()
+
+		req.result <- writeResult{n: len(frame.data), err: nil}
+		close(cancel)
+
+		res := <-resCh
+		if res.n != len(frame.data) || res.err != io.ErrClosedPipe {
+			t.Fatalf("writeFrameInternal = (%d, %v); want (%d, %v)",
+				res.n, res.err, len(frame.data), io.ErrClosedPipe)
+		}
+	})
+
+	t.Run("streamWrite", func(t *testing.T) {
+		for _, version := range []int{1, 2} {
+			for _, half := range []bool{false, true} {
+				name := fmt.Sprintf("v%d/Close", version)
+				if half {
+					name = fmt.Sprintf("v%d/CloseWrite", version)
+				}
+				t.Run(name, func(t *testing.T) {
+					defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+					prevGC := debug.SetGCPercent(-1)
+					defer debug.SetGCPercent(prevGC)
+
+					const maxAttempts = 64
+					observedRace := false
+
+					for range maxAttempts {
+						cfg := DefaultConfig()
+						cfg.Version = version
+						cfg.KeepAliveDisabled = true
+
+						clientConn, serverConn := net.Pipe()
+						raceConn := newResultCancelRaceConn(clientConn)
+
+						clientSess, err := Client(raceConn, cfg)
+						if err != nil {
+							clientConn.Close()
+							serverConn.Close()
+							t.Fatal(err)
+						}
+						serverSess, err := Server(serverConn, cfg)
+						if err != nil {
+							clientSess.Close()
+							serverConn.Close()
+							t.Fatal(err)
+						}
+
+						var wg sync.WaitGroup
+						cleanupIter := func() {
+							raceConn.ReleasePSH()
+							raceConn.ReleaseBarrier()
+							clientSess.Close()
+							serverSess.Close()
+							wg.Wait()
+						}
+
+						cs, err := clientSess.OpenStream()
+						if err != nil {
+							cleanupIter()
+							t.Fatal(err)
+						}
+						ss, err := serverSess.AcceptStream()
+						if err != nil {
+							cleanupIter()
+							t.Fatal(err)
+						}
+
+						payload := []byte("payload")
+						serverReadDone := make(chan struct{})
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							buf := make([]byte, len(payload))
+							_, _ = io.ReadFull(ss, buf)
+							close(serverReadDone)
+							_, _ = io.Copy(io.Discard, ss)
+						}()
+
+						type streamWriteOutcome struct {
+							n               int
+							err             error
+							writeDoneClosed bool
+						}
+						writeResCh := make(chan streamWriteOutcome, 1)
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							n, err := cs.Write(payload)
+							writeDoneClosed := false
+							select {
+							case <-cs.writeDone:
+								writeDoneClosed = true
+							default:
+							}
+							writeResCh <- streamWriteOutcome{
+								n:               n,
+								err:             err,
+								writeDoneClosed: writeDoneClosed,
+							}
+						}()
+
+						select {
+						case <-raceConn.pshWritten:
+						case <-time.After(time.Second):
+							cleanupIter()
+							t.Fatal("sendLoop did not write cmdPSH")
+						}
+						select {
+						case <-serverReadDone:
+						case <-time.After(time.Second):
+							cleanupIter()
+							t.Fatal("server stream did not finish reading cmdPSH")
+						}
+
+						clientSess.shaper <- writeRequest{
+							class:  CLSDATA,
+							frame:  newFrame(byte(version), cmdNOP, 0),
+							seq:    clientSess.requestID.Add(1),
+							result: make(chan writeResult, 1),
+						}
+						waitSQ := time.Now().Add(time.Second)
+						for clientSess.sq.Len() < 1 {
+							if time.Now().After(waitSQ) {
+								cleanupIter()
+								t.Fatal("barrier NOP did not enter shaper queue")
+							}
+							runtime.Gosched()
+						}
+
+						closeErrCh := make(chan error, 1)
+						closeParked := make(chan struct{})
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							close(closeParked)
+							select {
+							case <-raceConn.triggerClose:
+								if half {
+									closeErrCh <- cs.CloseWrite()
+								} else {
+									closeErrCh <- cs.Close()
+								}
+							case <-clientSess.done:
+							}
+						}()
+						<-closeParked
+						runtime.Gosched()
+
+						raceConn.ReleasePSH()
+
+						var outcome streamWriteOutcome
+						select {
+						case outcome = <-writeResCh:
+						case <-time.After(time.Second):
+							cleanupIter()
+							t.Fatal("timed out waiting for Stream.Write result")
+						}
+
+						raceConn.ReleaseBarrier()
+						select {
+						case err := <-closeErrCh:
+							if err != nil {
+								cleanupIter()
+								t.Fatalf("close operation failed: %v", err)
+							}
+						case <-time.After(time.Second):
+							cleanupIter()
+							t.Fatal("timed out waiting for Close/CloseWrite to finish")
+						}
+
+						cleanupIter()
+
+						if !outcome.writeDoneClosed {
+							// Under -race, Go's randomizeScheduler may schedule
+							// cs.Write ahead of the Close/CloseWrite goroutine;
+							// before writeDone closes, Write must still succeed.
+							if outcome.n != len(payload) || outcome.err != nil {
+								t.Fatalf("pre-close Stream.Write = (%d, %v); want (%d, nil)",
+									outcome.n, outcome.err, len(payload))
+							}
+							continue
+						}
+
+						if outcome.n != len(payload) || outcome.err != io.ErrClosedPipe {
+							t.Fatalf("Stream.Write = (%d, %v); want (%d, %v)",
+								outcome.n, outcome.err, len(payload), io.ErrClosedPipe)
+						}
+						observedRace = true
+						break
+					}
+
+					if !observedRace {
+						t.Fatalf("Close/CloseWrite did not win scheduler race before Write resumed across %d attempts", maxAttempts)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("bothPreReady", func(t *testing.T) {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+		newMinimalSession := func(shaper chan writeRequest) *Session {
+			return &Session{
+				config:     DefaultConfig(),
+				done:       make(chan struct{}),
+				writeDone:  make(chan struct{}),
+				shaper:     shaper,
+				activeCall: libsync.NewQuit(),
+			}
+		}
+
+		t.Run("cancelFirst", func(t *testing.T) {
+			for range 100 {
+				shaper := make(chan writeRequest)
+				sess := newMinimalSession(shaper)
+				frame := newFrame(1, cmdPSH, 1)
+				frame.data = []byte("payload")
+				deadline := make(chan struct{})
+				cancel := make(chan struct{})
+
+				resCh := make(chan writeResult, 1)
+				go func() {
+					n, err := writeFrameInternal(sess, frame, deadline, cancel, CLSDATA)
+					resCh <- writeResult{n: n, err: err}
+				}()
+
+				req := <-shaper
+				runtime.Gosched()
+
+				close(cancel)
+				req.result <- writeResult{n: len(frame.data), err: nil}
+
+				res := <-resCh
+				if res.n != len(frame.data) || res.err != io.ErrClosedPipe {
+					t.Fatalf("writeFrameInternal = (%d, %v); want (%d, %v)",
+						res.n, res.err, len(frame.data), io.ErrClosedPipe)
+				}
+			}
+		})
+
+		t.Run("deadlineFirstWithSuccess", func(t *testing.T) {
+			for range 100 {
+				shaper := make(chan writeRequest)
+				sess := newMinimalSession(shaper)
+				frame := newFrame(1, cmdPSH, 1)
+				frame.data = []byte("payload")
+				deadline := make(chan struct{})
+				cancel := make(chan struct{})
+
+				resCh := make(chan writeResult, 1)
+				go func() {
+					n, err := writeFrameInternal(sess, frame, deadline, cancel, CLSDATA)
+					resCh <- writeResult{n: n, err: err}
+				}()
+
+				req := <-shaper
+				runtime.Gosched()
+
+				close(deadline)
+				req.result <- writeResult{n: len(frame.data), err: nil}
+
+				res := <-resCh
+				if res.n != len(frame.data) || res.err != nil {
+					t.Fatalf("writeFrameInternal = (%d, %v); want (%d, nil)",
+						res.n, res.err, len(frame.data))
+				}
+			}
+		})
+
+		t.Run("deadlineFirstWithSocketErr", func(t *testing.T) {
+			for range 100 {
+				shaper := make(chan writeRequest)
+				sess := newMinimalSession(shaper)
+				frame := newFrame(1, cmdPSH, 1)
+				frame.data = []byte("payload")
+				deadline := make(chan struct{})
+				cancel := make(chan struct{})
+
+				resCh := make(chan writeResult, 1)
+				go func() {
+					n, err := writeFrameInternal(sess, frame, deadline, cancel, CLSDATA)
+					resCh <- writeResult{n: n, err: err}
+				}()
+
+				req := <-shaper
+				runtime.Gosched()
+
+				close(deadline)
+				req.result <- writeResult{n: 3, err: io.ErrShortWrite}
+
+				res := <-resCh
+				if res.n != 3 || res.err != io.ErrShortWrite {
+					t.Fatalf("writeFrameInternal = (%d, %v); want (3, %v)",
+						res.n, res.err, io.ErrShortWrite)
+				}
+			}
+		})
+	})
+}
+
+func TestWriteV2PreEnqueueTimeoutRollsBackNumWritten(t *testing.T) {
+	const (
+		frameSize  = 32768
+		windowSize = 65536
+	)
+
+	cfg := DefaultConfig()
+	cfg.Version = 2
+	cfg.MaxFrameSize = frameSize
+	cfg.MaxReceiveBuffer = windowSize
+	cfg.MaxStreamBuffer = windowSize
+	cfg.KeepAliveDisabled = true
+
+	clientConn, serverConn := net.Pipe()
+	gate := newGateWriteConn(clientConn)
+
+	clientSess, err := Client(gate, cfg)
+	if err != nil {
+		clientConn.Close()
+		serverConn.Close()
+		t.Fatal(err)
+	}
+	serverSess, err := Server(serverConn, cfg)
+	if err != nil {
+		clientSess.Close()
+		serverConn.Close()
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		clientSess.Close()
+		gate.UnblockWrites()
+		serverSess.Close()
+		wg.Wait()
+	})
+
+	openDrainedPair := func() *Stream {
+		cs, err := clientSess.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss, err := serverSess.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = io.Copy(io.Discard, ss)
+		}()
+		return cs
+	}
+
+	csA1 := openDrainedPair()
+	csA2 := openDrainedPair()
+
+	csB, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssB, err := serverSess.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	warmup := []byte{0}
+	if n, err := csB.Write(warmup); err != nil || n != 1 {
+		t.Fatalf("csB warmup Write = (%d, %v); want (1, nil)", n, err)
+	}
+	warmupRead := make([]byte, 1)
+	if _, err := io.ReadFull(ssB, warmupRead); err != nil {
+		t.Fatalf("ssB warmup ReadFull: %v", err)
+	}
+	waitWindowDeadline := time.Now().Add(time.Second)
+	for atomic.LoadUint32(&csB.peerWindow) != windowSize || csB.peerConsumed.Load() != 1 {
+		if time.Now().After(waitWindowDeadline) {
+			t.Fatalf("csB peerWindow=%d peerConsumed=%d; want %d and 1",
+				atomic.LoadUint32(&csB.peerWindow), csB.peerConsumed.Load(), windowSize)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	started := gate.BlockWrites()
+
+	filler := make([]byte, frameSize)
+	fillerErrs := make(chan error, 2)
+	for _, cs := range []*Stream{csA1, csA2} {
+		wg.Add(1)
+		go func(s *Stream) {
+			defer wg.Done()
+			_, err := s.Write(filler)
+			fillerErrs <- err
+		}(cs)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("sendLoop did not enter blocked Write")
+	}
+
+	waitBudgetDeadline := time.Now().Add(time.Second)
+	for {
+		clientSess.writeBudget.mu.Lock()
+		full := clientSess.writeBudget.usedBytes >= clientSess.writeBudget.limitBytes
+		clientSess.writeBudget.mu.Unlock()
+		if full {
+			break
+		}
+		if time.Now().After(waitBudgetDeadline) {
+			t.Fatal("writeBudget did not saturate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	blockedPayload := make([]byte, frameSize)
+	for i := range 2 {
+		if err := csB.SetWriteDeadline(time.Now().Add(15 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := csB.Write(blockedPayload); n != 0 || err != ErrTimeout {
+			t.Fatalf("csB pre-enqueue Write %d = (%d, %v); want (0, %v)", i+1, n, err, ErrTimeout)
+		}
+	}
+
+	if err := csB.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	gate.UnblockWrites()
+
+	for i := range 2 {
+		select {
+		case err := <-fillerErrs:
+			if err != nil {
+				t.Fatalf("filler Write %d error = %v; want nil", i+1, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("filler Write %d did not complete after unblock", i+1)
+		}
+	}
+
+	msg := []byte("recovered after pre-enqueue timeouts")
+	if err := csB.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := csB.Write(msg); err != nil || n != len(msg) {
+		t.Fatalf("csB recovery Write = (%d, %v); want (%d, nil)", n, err, len(msg))
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(ssB, got); err != nil {
+		t.Fatalf("ssB recovery ReadFull: %v", err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatalf("ssB received %q; want %q", got, msg)
 	}
 }

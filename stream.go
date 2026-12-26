@@ -740,7 +740,10 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 
 		frame.data = b[:size]
 		s.numWritten.Add(uint32(size))
-		n, err := writeFrameInternal(s.sess, frame, s.writeDeadline.Done(), s.writeDone, CLSDATA)
+		n, enqueued, err := writeFrameEnqueued(s.sess, frame, s.writeDeadline.Done(), s.writeDone, CLSDATA)
+		if !enqueued {
+			s.numWritten.Add(-uint32(size))
+		}
 		sent += n
 		if err != nil {
 			return sent, err
@@ -804,7 +807,10 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 				frame.data = bts[:size]
 
 				s.numWritten.Add(uint32(size))
-				nw, err := writeFrameInternal(s.sess, frame, s.writeDeadline.Done(), s.writeDone, CLSDATA)
+				nw, enqueued, err := writeFrameEnqueued(s.sess, frame, s.writeDeadline.Done(), s.writeDone, CLSDATA)
+				if !enqueued {
+					s.numWritten.Add(-uint32(size))
+				}
 				sent += nw
 				if err != nil {
 					return sent, err
