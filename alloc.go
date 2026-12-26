@@ -45,21 +45,6 @@ func free(p *[]byte) {
 	defaultAllocator.Put(p)
 }
 
-func payloadAllocSize(size int) int {
-	if size <= 0 {
-		return 0
-	}
-	if size > 65536 {
-		return size
-	}
-
-	bits := msb(size)
-	if size == 1<<bits {
-		return size
-	}
-	return 1 << (bits + 1)
-}
-
 // Allocator pools byte slices for incoming frames.
 type Allocator struct {
 	buffers []sync.Pool
