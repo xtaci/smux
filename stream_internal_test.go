@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1355,70 +1356,355 @@ func TestSendWindowUpdatePreservesSessionWriteErrClosedPipe(t *testing.T) {
 			})
 		}
 	})
+}
 
-	t.Run("normalHalfCloseReturnsNil", func(t *testing.T) {
-		cfg := DefaultConfig()
-		cfg.Version = 2
-		sess := &Session{
-			config:       cfg,
-			streams:      xsync.NewMap[uint32, *stream](),
-			readDone:     make(chan struct{}),
-			writeDone:    make(chan struct{}),
-			bucketNotify: make(chan struct{}, 1),
-			done:         make(chan struct{}),
-			activeCall:   libsync.NewQuit(),
-		}
-		st := newStream(1, cfg.MaxFrameSize, sess)
-		sess.streams.Store(st.id, st)
-		buf := malloc(4)
-		copy(*buf, "data")
-		st.pushBytes(buf)
-		st.fin()
-		if !st.isWriteClosed.Swap(true) {
-			close(st.writeDone)
-		}
-		st.tryHalfCloseCleanup()
+type cmdGateConn struct {
+	net.Conn
+	started chan struct{}
+	release chan struct{}
+	finErr  error
+}
 
-		if err := st.sendWindowUpdate(1); err != nil {
-			t.Fatalf("sendWindowUpdate after normal half-close error = %v; want nil", err)
+func (c *cmdGateConn) Write(p []byte) (int, error) {
+	if len(p) >= 2 && p[1] == cmdFIN && c.finErr != nil {
+		return 0, c.finErr
+	}
+	if len(p) >= 2 && p[1] == cmdPSH && c.started != nil {
+		select {
+		case c.started <- struct{}{}:
+		default:
 		}
+		<-c.release
+	}
+	return c.Conn.Write(p)
+}
+
+type gateVectorConn struct {
+	net.Conn
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *gateVectorConn) WriteBuffers(parts [][]byte) (int, error) {
+	if len(parts) > 0 && len(parts[0]) >= 2 && parts[0][1] == cmdPSH {
+		select {
+		case c.started <- struct{}{}:
+		default:
+		}
+		<-c.release
+	}
+	var out []byte
+	for _, part := range parts {
+		out = append(out, part...)
+	}
+	return c.Conn.Write(out)
+}
+
+func TestStreamCloseDoesNotRetainWriteBufferWhenQueued(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		for _, half := range []bool{false, true} {
+			t.Run(fmt.Sprintf("v%d/CloseWrite=%v", version, half), func(t *testing.T) {
+				cfg := DefaultConfig()
+				cfg.Version = version
+				cfg.KeepAliveDisabled = true
+
+				c, p := net.Pipe()
+				gate := &cmdGateConn{
+					Conn:    c,
+					started: make(chan struct{}, 1),
+					release: make(chan struct{}),
+				}
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(gate.release) }) }
+
+				client, err := Client(gate, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				server, err := Server(p, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					release()
+					client.Close()
+					server.Close()
+				})
+
+				a, err := client.OpenStream()
+				if err != nil {
+					t.Fatal(err)
+				}
+				peerA, err := server.AcceptStream()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer runtime.KeepAlive(peerA)
+
+				b, err := client.OpenStream()
+				if err != nil {
+					t.Fatal(err)
+				}
+				peerB, err := server.AcceptStream()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				first := make(chan error, 1)
+				go func() {
+					_, err := a.Write([]byte("hold"))
+					first <- err
+				}()
+				select {
+				case <-gate.started:
+				case <-time.After(time.Second):
+					t.Fatal("first write did not start")
+				}
+
+				buf := []byte("ORIGINAL")
+				done := make(chan writeResult, 1)
+				go func() {
+					n, err := b.Write(buf)
+					done <- writeResult{n, err}
+				}()
+
+				waitEnd := time.Now().Add(time.Second)
+				for client.sq.Len() == 0 {
+					if time.Now().After(waitEnd) {
+						t.Fatal("second write not queued")
+					}
+					runtime.Gosched()
+				}
+
+				closed := make(chan error, 1)
+				go func() {
+					if half {
+						closed <- b.CloseWrite()
+					} else {
+						closed <- b.Close()
+					}
+				}()
+
+				var r writeResult
+				select {
+				case r = <-done:
+					if r.err != io.ErrClosedPipe {
+						t.Fatalf("Write returned (%d, %v); want io.ErrClosedPipe", r.n, r.err)
+					}
+					copy(buf, "REPLACED")
+				case <-time.After(500 * time.Millisecond):
+					t.Fatal("Write still blocked after closing stream")
+				}
+
+				release()
+				if err := <-first; err != nil {
+					t.Fatal(err)
+				}
+				if err := <-closed; err != nil {
+					t.Fatal(err)
+				}
+
+				if err := peerB.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				got, err := io.ReadAll(peerB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got) != 0 && string(got) != "ORIGINAL" {
+					t.Fatalf("Write returned (%d, %v), peer subsequently read %q", r.n, r.err, got)
+				}
+			})
+		}
+	}
+}
+
+func TestStreamCloseDoesNotRetainWriteBufferInFlightWriteBuffers(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.KeepAliveDisabled = true
+
+	c, p := net.Pipe()
+	gate := &gateVectorConn{
+		Conn:    c,
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate.release) }) }
+
+	client, err := Client(gate, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := Server(p, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		release()
+		client.Close()
+		server.Close()
 	})
 
-	t.Run("normalHalfCloseRaceReturnsNil", func(t *testing.T) {
-		cfg := DefaultConfig()
-		cfg.Version = 2
-		shaper := make(chan writeRequest)
-		sess := &Session{
-			config:       cfg,
-			streams:      xsync.NewMap[uint32, *stream](),
-			readDone:     make(chan struct{}),
-			writeDone:    make(chan struct{}),
-			bucketNotify: make(chan struct{}, 1),
-			shaper:       shaper,
-			done:         make(chan struct{}),
-			activeCall:   libsync.NewQuit(),
-		}
-		st := newStream(1, cfg.MaxFrameSize, sess)
-		sess.streams.Store(st.id, st)
-		buf := malloc(4)
-		copy(*buf, "data")
-		st.pushBytes(buf)
+	a, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := server.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
 
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- st.sendWindowUpdate(1)
-		}()
+	data := []byte("ORIGINAL")
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Write(data)
+		done <- err
+	}()
+	select {
+	case <-gate.started:
+	case <-time.After(time.Second):
+		t.Fatal("WriteBuffers did not start")
+	}
 
-		req := <-shaper
-		st.fin()
-		if !st.isWriteClosed.Swap(true) {
-			close(st.writeDone)
+	closed := make(chan error, 1)
+	go func() { closed <- a.Close() }()
+	select {
+	case err := <-done:
+		if err != io.ErrClosedPipe {
+			t.Fatalf("Write error = %v; want %v", err, io.ErrClosedPipe)
 		}
-		st.tryHalfCloseCleanup()
+	case <-time.After(time.Second):
+		t.Fatal("Write still blocked after Close")
+	}
 
-		if err := <-errCh; err != nil {
-			t.Fatalf("sendWindowUpdate racing with normal half-close error = %v; want nil", err)
-		}
-		req.result <- writeResult{}
+	copy(data, "REPLACED")
+	release()
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := b.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "ORIGINAL" {
+		t.Fatalf("in-flight WriteBuffers sent %q; want %q", got, "ORIGINAL")
+	}
+}
+
+func TestHalfCloseV2ReadPreservesSessionWriteError(t *testing.T) {
+	failure := errors.New("FIN failed")
+	cfg := DefaultConfig()
+	cfg.Version = 2
+	cfg.KeepAliveDisabled = true
+
+	c, p := net.Pipe()
+	wrap := &cmdGateConn{Conn: c, finErr: failure}
+	client, err := Client(wrap, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := Server(p, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
 	})
+
+	a, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := server.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.KeepAlive(b)
+
+	if _, err := b.Write([]byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	<-a.readDone
+	if err := a.CloseWrite(); err != failure {
+		t.Fatalf("CloseWrite = %v; want %v", err, failure)
+	}
+	<-client.writeDone
+
+	buf := make([]byte, 4)
+	n, err := a.Read(buf)
+	if n != 4 || err != failure {
+		t.Fatalf("Read after failed FIN = (%d, %v); want (4, %v)", n, err, failure)
+	}
+}
+
+func TestStreamCloseAfterNormalHalfCloseUnblocksV2SendWindowUpdate(t *testing.T) {
+	var wg sync.WaitGroup
+	clientSess, serverSess, gate := newGatedSessionPair(t, 2, &wg)
+
+	cs, err := clientSess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss, err := serverSess.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte("unread data after half close")
+	if _, err := ss.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := ss.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cs.readDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for peer FIN")
+	}
+	if err := cs.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cs.GetDieCh():
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for half-close done")
+	}
+
+	started := gate.BlockWrites()
+	readErrCh := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := cs.Read(make([]byte, len(payload)))
+		readErrCh <- err
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("Read did not enter blocked sendWindowUpdate")
+	}
+
+	if err := cs.Close(); err != io.ErrClosedPipe {
+		t.Fatalf("Close after half-close = %v; want %v", err, io.ErrClosedPipe)
+	}
+
+	select {
+	case err := <-readErrCh:
+		if err != io.ErrClosedPipe {
+			t.Fatalf("Read error = %v; want %v", err, io.ErrClosedPipe)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Read remained blocked in sendWindowUpdate after Stream.Close")
+	}
 }

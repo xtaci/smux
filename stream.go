@@ -58,6 +58,7 @@ type stream struct {
 	done        chan struct{}
 	isClosed    atomic.Bool // Tracks full closure and guards closing done once.
 	forcedClose atomic.Bool // Set when Close or Session.Close aborts the stream.
+	forcedDone  chan struct{}
 
 	v2WriteLock sync.Mutex // Serializes v2 window reservations between writers.
 
@@ -205,6 +206,7 @@ func newStream(id uint32, frameSize int, sess *Session) *stream {
 	s.frameSize = frameSize
 	s.sess = sess
 	s.done = make(chan struct{})
+	s.forcedDone = make(chan struct{})
 	s.readDone = make(chan struct{})
 	s.writeDone = make(chan struct{})                                 // Signals local write-side closure.
 	s.peerWindow = initialPeerWindow                                  // Initial peer receive window.
@@ -537,22 +539,12 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 
 // sendWindowUpdate reports the number of bytes consumed and the receive window to the peer.
 func (s *stream) sendWindowUpdate(consumed uint32) error {
-	if s.isGracefullyClosed() {
-		return nil
-	}
-
 	frame := newFrame(byte(s.sess.config.Version), cmdUPD, s.id)
 	var hdr updHeader
 	binary.LittleEndian.PutUint32(hdr[:], consumed)
 	binary.LittleEndian.PutUint32(hdr[4:], uint32(s.sess.config.MaxStreamBuffer))
 	frame.data = hdr[:]
-	_, err := writeFrameInternal(s.sess, frame, s.readDeadline.Done(), s.done, CLSCTRL) // Keep flow-control updates ahead of data frames.
-	if err == io.ErrClosedPipe && s.isGracefullyClosed() && !s.sess.IsClosed() {
-		if s.sess.writeClosed.Load() {
-			return s.sess.writeErr
-		}
-		return nil
-	}
+	_, err := writeFrameInternal(s.sess, frame, s.readDeadline.Done(), s.forcedDone, CLSCTRL) // Keep flow-control updates ahead of data frames.
 	return err
 }
 
@@ -898,7 +890,9 @@ func (s *Stream) CloseWrite() error {
 
 // Close fully closes the stream (both read and write sides).
 func (s *stream) Close() error {
-	s.forcedClose.Store(true)
+	if !s.forcedClose.Swap(true) {
+		close(s.forcedDone)
+	}
 
 	if s.isClosed.Swap(true) {
 		// Half-close cleanup may have closed done while unread data kept the
@@ -972,7 +966,9 @@ func (s *Stream) SetDeadline(t time.Time) error {
 
 // sessionClose closes the stream when its session shuts down.
 func (s *stream) sessionClose() {
-	s.forcedClose.Store(true)
+	if !s.forcedClose.Swap(true) {
+		close(s.forcedDone)
+	}
 	if !s.isWriteClosed.Swap(true) {
 		close(s.writeDone)
 	}
@@ -1088,8 +1084,4 @@ func (s *stream) tryHalfCloseCleanup() {
 // isForcedClosed reports whether the stream was closed explicitly or by its session.
 func (s *stream) isForcedClosed() bool {
 	return s.forcedClose.Load()
-}
-
-func (s *stream) isGracefullyClosed() bool {
-	return s.isClosed.Load() && !s.isForcedClosed()
 }
