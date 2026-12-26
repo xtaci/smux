@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -680,5 +681,531 @@ func TestWriteV2CounterWraparound(t *testing.T) {
 		case <-timer.C:
 			t.Fatalf("peerConsumed = %d; want %d", clientStream.peerConsumed.Load(), want)
 		}
+	}
+}
+
+type gateWriteConn struct {
+	net.Conn
+	mu        sync.Mutex
+	gate      chan struct{}
+	started   chan struct{}
+	closeOnce sync.Once
+	closedCh  chan struct{}
+}
+
+func newGateWriteConn(c net.Conn) *gateWriteConn {
+	return &gateWriteConn{
+		Conn:     c,
+		closedCh: make(chan struct{}),
+	}
+}
+
+func (c *gateWriteConn) BlockWrites() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gate = make(chan struct{})
+	c.started = make(chan struct{}, 1)
+	return c.started
+}
+
+func (c *gateWriteConn) UnblockWrites() {
+	c.mu.Lock()
+	gate := c.gate
+	c.gate = nil
+	c.mu.Unlock()
+	if gate != nil {
+		close(gate)
+	}
+}
+
+func (c *gateWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	gate := c.gate
+	started := c.started
+	c.mu.Unlock()
+
+	if gate != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-gate:
+		case <-c.closedCh:
+			return 0, io.ErrClosedPipe
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *gateWriteConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closedCh)
+	})
+	return c.Conn.Close()
+}
+
+func newGatedSessionPair(t *testing.T, version int, wg *sync.WaitGroup) (*Session, *Session, *gateWriteConn) {
+	t.Helper()
+
+	cfg := DefaultConfig()
+	cfg.Version = version
+	cfg.KeepAliveDisabled = true
+
+	clientConn, serverConn := net.Pipe()
+	gate := newGateWriteConn(clientConn)
+
+	clientSess, err := Client(gate, cfg)
+	if err != nil {
+		clientConn.Close()
+		serverConn.Close()
+		t.Fatal(err)
+	}
+	serverSess, err := Server(serverConn, cfg)
+	if err != nil {
+		clientSess.Close()
+		serverConn.Close()
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		clientSess.Close()
+		gate.UnblockWrites()
+		serverSess.Close()
+		wg.Wait()
+	})
+
+	return clientSess, serverSess, gate
+}
+
+func TestStreamCloseUnblocksWrite(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			var wg sync.WaitGroup
+			clientSess, serverSess, gate := newGatedSessionPair(t, version, &wg)
+
+			cs, err := clientSess.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := serverSess.AcceptStream(); err != nil {
+				t.Fatal(err)
+			}
+
+			started := gate.BlockWrites()
+			writeErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := cs.Write([]byte("blocked payload"))
+				writeErrCh <- err
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("sendLoop did not enter blocked Write")
+			}
+
+			closeErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				closeErrCh <- cs.Close()
+			}()
+
+			select {
+			case <-cs.GetDieCh():
+			case <-time.After(time.Second):
+				t.Fatal("Stream.Close did not close stream done channel")
+			}
+
+			select {
+			case err := <-writeErrCh:
+				if err != io.ErrClosedPipe {
+					t.Fatalf("Stream.Write error = %v; want %v", err, io.ErrClosedPipe)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("Stream.Write remained blocked after Stream.Close while Session stayed open")
+			}
+
+			if clientSess.IsClosed() {
+				t.Fatal("client session unexpectedly closed")
+			}
+
+			gate.UnblockWrites()
+			select {
+			case err := <-closeErrCh:
+				if err != nil {
+					t.Fatalf("Stream.Close error after unblock = %v; want nil", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Stream.Close did not finish after conn unblocked")
+			}
+
+			cs2, err := clientSess.OpenStream()
+			if err != nil {
+				t.Fatalf("OpenStream after unblock failed: %v", err)
+			}
+			ss2, err := serverSess.AcceptStream()
+			if err != nil {
+				t.Fatalf("AcceptStream after unblock failed: %v", err)
+			}
+
+			msg := []byte("session still healthy")
+			if n, err := cs2.Write(msg); err != nil || n != len(msg) {
+				t.Fatalf("new stream write = (%d, %v); want (%d, nil)", n, err, len(msg))
+			}
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(ss2, got); err != nil {
+				t.Fatalf("new stream server read failed: %v", err)
+			}
+			if !bytes.Equal(got, msg) {
+				t.Fatalf("new stream received %q; want %q", got, msg)
+			}
+
+			reply := []byte("ack")
+			if n, err := ss2.Write(reply); err != nil || n != len(reply) {
+				t.Fatalf("new stream server write = (%d, %v); want (%d, nil)", n, err, len(reply))
+			}
+			gotReply := make([]byte, len(reply))
+			if _, err := io.ReadFull(cs2, gotReply); err != nil {
+				t.Fatalf("new stream client read failed: %v", err)
+			}
+			if !bytes.Equal(gotReply, reply) {
+				t.Fatalf("new stream reply %q; want %q", gotReply, reply)
+			}
+		})
+	}
+}
+
+func TestStreamCloseWriteUnblocksWrite(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			var wg sync.WaitGroup
+			clientSess, serverSess, gate := newGatedSessionPair(t, version, &wg)
+
+			cs, err := clientSess.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ss, err := serverSess.AcceptStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			started := gate.BlockWrites()
+			writeErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := cs.Write([]byte("blocked payload"))
+				writeErrCh <- err
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("sendLoop did not enter blocked Write")
+			}
+
+			closeWriteErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				closeWriteErrCh <- cs.CloseWrite()
+			}()
+
+			select {
+			case <-cs.writeDone:
+			case <-time.After(time.Second):
+				t.Fatal("Stream.CloseWrite did not close writeDone channel")
+			}
+
+			select {
+			case err := <-writeErrCh:
+				if err != io.ErrClosedPipe {
+					t.Fatalf("Stream.Write error = %v; want %v", err, io.ErrClosedPipe)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("Stream.Write remained blocked after Stream.CloseWrite while Session stayed open")
+			}
+
+			if clientSess.IsClosed() {
+				t.Fatal("client session unexpectedly closed")
+			}
+
+			gate.UnblockWrites()
+			select {
+			case err := <-closeWriteErrCh:
+				if err != nil {
+					t.Fatalf("Stream.CloseWrite error after unblock = %v; want nil", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Stream.CloseWrite did not finish after conn unblocked")
+			}
+
+			reply := []byte("still readable")
+			if n, err := ss.Write(reply); err != nil || n != len(reply) {
+				t.Fatalf("server write after client CloseWrite = (%d, %v); want (%d, nil)", n, err, len(reply))
+			}
+			buf := make([]byte, len(reply))
+			if _, err := io.ReadFull(cs, buf); err != nil {
+				t.Fatalf("client read after CloseWrite failed: %v", err)
+			}
+			if !bytes.Equal(buf, reply) {
+				t.Fatalf("client read %q; want %q", buf, reply)
+			}
+		})
+	}
+}
+
+func TestStreamCloseUnblocksWriteWhenShaperFull(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			var wg sync.WaitGroup
+			clientSess, serverSess, gate := newGatedSessionPair(t, version, &wg)
+
+			cs, err := clientSess.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := serverSess.AcceptStream(); err != nil {
+				t.Fatal(err)
+			}
+
+			started := gate.BlockWrites()
+			clientSess.shaper <- writeRequest{
+				class:  CLSDATA,
+				frame:  newFrame(byte(version), cmdNOP, 0),
+				seq:    clientSess.requestID.Add(1),
+				result: make(chan writeResult, 1),
+			}
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("sendLoop did not block on initial NOP frame")
+			}
+
+			fillTimer := time.NewTimer(200 * time.Millisecond)
+			defer stopTimer(fillTimer)
+		fillLoop:
+			for {
+				if !fillTimer.Stop() {
+					select {
+					case <-fillTimer.C:
+					default:
+					}
+				}
+				fillTimer.Reset(200 * time.Millisecond)
+
+				req := writeRequest{
+					class:  CLSDATA,
+					frame:  newFrame(byte(version), cmdNOP, 0),
+					seq:    clientSess.requestID.Add(1),
+					result: make(chan writeResult, 1),
+				}
+				select {
+				case clientSess.shaper <- req:
+				case <-fillTimer.C:
+					break fillLoop
+				}
+			}
+
+			if clientSess.sq.Len() < maxShaperSize || len(clientSess.shaper) != cap(clientSess.shaper) {
+				t.Fatalf("shaper not full: sq.Len()=%d (want >=%d), len(shaper)=%d (want %d)",
+					clientSess.sq.Len(), maxShaperSize, len(clientSess.shaper), cap(clientSess.shaper))
+			}
+
+			payload1 := []byte("writer-1")
+			write1ErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := cs.Write(payload1)
+				write1ErrCh <- err
+			}()
+
+			waitDeadline := time.Now().Add(time.Second)
+			for cs.numWritten.Load() < uint32(len(payload1)) {
+				if time.Now().After(waitDeadline) {
+					t.Fatal("writer 1 did not enter writeFrameInternal")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(15 * time.Millisecond)
+
+			var write2ErrCh chan error
+			if version == 2 {
+				write2ErrCh = make(chan error, 1)
+				writer2Started := make(chan struct{})
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					close(writer2Started)
+					_, err := cs.Write([]byte("writer-2"))
+					write2ErrCh <- err
+				}()
+				<-writer2Started
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			select {
+			case err := <-write1ErrCh:
+				t.Fatalf("writer 1 returned early before Stream.Close: %v", err)
+			default:
+			}
+			if write2ErrCh != nil {
+				select {
+				case err := <-write2ErrCh:
+					t.Fatalf("writer 2 returned early before Stream.Close: %v", err)
+				default:
+				}
+			}
+
+			closeErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				closeErrCh <- cs.Close()
+			}()
+
+			select {
+			case <-cs.GetDieCh():
+			case <-time.After(time.Second):
+				t.Fatal("Stream.Close did not close stream done channel")
+			}
+
+			select {
+			case err := <-write1ErrCh:
+				if err != io.ErrClosedPipe {
+					t.Fatalf("writer 1 error = %v; want %v", err, io.ErrClosedPipe)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatal("writer 1 remained blocked in sendWriteRequest after Stream.Close")
+			}
+
+			if write2ErrCh != nil {
+				select {
+				case err := <-write2ErrCh:
+					if err != io.ErrClosedPipe {
+						t.Fatalf("writer 2 error = %v; want %v", err, io.ErrClosedPipe)
+					}
+				case <-time.After(500 * time.Millisecond):
+					t.Fatal("writer 2 remained blocked on v2WriteLock after Stream.Close")
+				}
+			}
+
+			if clientSess.IsClosed() {
+				t.Fatal("client session unexpectedly closed")
+			}
+
+			gate.UnblockWrites()
+			select {
+			case err := <-closeErrCh:
+				if err != nil {
+					t.Fatalf("Stream.Close error after unblock = %v; want nil", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Stream.Close did not finish after conn unblocked")
+			}
+		})
+	}
+}
+
+func TestStreamCloseUnblocksV2SendWindowUpdate(t *testing.T) {
+	for _, useWriteTo := range []bool{false, true} {
+		name := "Read"
+		if useWriteTo {
+			name = "WriteTo"
+		}
+		t.Run(name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			clientSess, serverSess, gate := newGatedSessionPair(t, 2, &wg)
+
+			cs, err := clientSess.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ss, err := serverSess.AcceptStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			payload := []byte("queued payload triggering v2 window update")
+			if n, err := ss.Write(payload); err != nil || n != len(payload) {
+				t.Fatalf("server write = (%d, %v); want (%d, nil)", n, err, len(payload))
+			}
+
+			waitDeadline := time.Now().Add(time.Second)
+			for {
+				cs.bufferLock.Lock()
+				buffered := cs.bufferRing.len()
+				cs.bufferLock.Unlock()
+				if buffered > 0 {
+					break
+				}
+				if time.Now().After(waitDeadline) {
+					t.Fatal("timed out waiting for payload to be buffered on client stream")
+				}
+				time.Sleep(time.Millisecond)
+			}
+
+			started := gate.BlockWrites()
+			readErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if useWriteTo {
+					_, err := cs.WriteTo(io.Discard)
+					readErrCh <- err
+					return
+				}
+				_, err := cs.Read(make([]byte, len(payload)))
+				readErrCh <- err
+			}()
+
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatalf("%s did not enter blocked sendWindowUpdate", name)
+			}
+
+			closeErrCh := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				closeErrCh <- cs.Close()
+			}()
+
+			select {
+			case <-cs.GetDieCh():
+			case <-time.After(time.Second):
+				t.Fatal("Stream.Close did not close stream done channel")
+			}
+
+			select {
+			case err := <-readErrCh:
+				if err != io.ErrClosedPipe {
+					t.Fatalf("%s error = %v; want %v", name, err, io.ErrClosedPipe)
+				}
+			case <-time.After(500 * time.Millisecond):
+				t.Fatalf("%s remained blocked in sendWindowUpdate after Stream.Close while Session stayed open", name)
+			}
+
+			if clientSess.IsClosed() {
+				t.Fatal("client session unexpectedly closed")
+			}
+
+			gate.UnblockWrites()
+			select {
+			case err := <-closeErrCh:
+				if err != nil {
+					t.Fatalf("Stream.Close error after unblock = %v; want nil", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Stream.Close did not finish after conn unblocked")
+			}
+		})
 	}
 }
