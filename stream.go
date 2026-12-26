@@ -58,6 +58,7 @@ type stream struct {
 	done        chan struct{}
 	isClosed    atomic.Bool // Tracks full closure and guards closing done once.
 	forcedClose atomic.Bool // Set when Close or Session.Close aborts the stream.
+	forcedDone  chan struct{}
 
 	v2WriteLock sync.Mutex // Serializes v2 window reservations between writers.
 
@@ -205,6 +206,7 @@ func newStream(id uint32, frameSize int, sess *Session) *stream {
 	s.frameSize = frameSize
 	s.sess = sess
 	s.done = make(chan struct{})
+	s.forcedDone = make(chan struct{})
 	s.readDone = make(chan struct{})
 	s.writeDone = make(chan struct{})                                 // Signals local write-side closure.
 	s.peerWindow = initialPeerWindow                                  // Initial peer receive window.
@@ -542,7 +544,7 @@ func (s *stream) sendWindowUpdate(consumed uint32) error {
 	binary.LittleEndian.PutUint32(hdr[:], consumed)
 	binary.LittleEndian.PutUint32(hdr[4:], uint32(s.sess.config.MaxStreamBuffer))
 	frame.data = hdr[:]
-	_, err := writeFrameInternal(s.sess, frame, s.readDeadline.Done(), CLSCTRL) // Keep flow-control updates ahead of data frames.
+	_, err := writeFrameInternal(s.sess, frame, s.readDeadline.Done(), s.forcedDone, CLSCTRL) // Keep flow-control updates ahead of data frames.
 	return err
 }
 
@@ -738,7 +740,10 @@ func (s *stream) writeV1(b []byte) (n int, err error) {
 
 		frame.data = b[:size]
 		s.numWritten.Add(uint32(size))
-		n, err := writeFrameInternal(s.sess, frame, s.writeDeadline.Done(), CLSDATA)
+		n, enqueued, err := writeFrameEnqueued(s.sess, frame, s.writeDeadline.Done(), s.writeDone, CLSDATA)
+		if !enqueued {
+			s.numWritten.Add(-uint32(size))
+		}
 		sent += n
 		if err != nil {
 			return sent, err
@@ -763,6 +768,10 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 	}
 	s.v2WriteLock.Lock()
 	defer s.v2WriteLock.Unlock()
+
+	if err := s.checkWriteClosed(); err != nil {
+		return 0, err
+	}
 
 	// Split the input into frames, respecting the peer's receive window.
 	sent := 0
@@ -798,7 +807,10 @@ func (s *stream) writeV2(b []byte) (n int, err error) {
 				frame.data = bts[:size]
 
 				s.numWritten.Add(uint32(size))
-				nw, err := writeFrameInternal(s.sess, frame, s.writeDeadline.Done(), CLSDATA)
+				nw, enqueued, err := writeFrameEnqueued(s.sess, frame, s.writeDeadline.Done(), s.writeDone, CLSDATA)
+				if !enqueued {
+					s.numWritten.Add(-uint32(size))
+				}
 				sent += nw
 				if err != nil {
 					return sent, err
@@ -877,14 +889,16 @@ func (s *Stream) CloseWrite() error {
 	timer := time.NewTimer(openCloseTimeout)
 	defer timer.Stop()
 
-	_, err := writeFrameInternal(s.sess, f, timer.C, CLSDATA)
+	_, err := writeFrameInternal(s.sess, f, timer.C, nil, CLSDATA)
 	s.tryHalfCloseCleanup()
 	return err
 }
 
 // Close fully closes the stream (both read and write sides).
 func (s *stream) Close() error {
-	s.forcedClose.Store(true)
+	if !s.forcedClose.Swap(true) {
+		close(s.forcedDone)
+	}
 
 	if s.isClosed.Swap(true) {
 		// Half-close cleanup may have closed done while unread data kept the
@@ -907,7 +921,7 @@ func (s *stream) Close() error {
 	timer := time.NewTimer(openCloseTimeout)
 	defer timer.Stop()
 
-	_, err := writeFrameInternal(s.sess, f, timer.C, CLSDATA) // Order FIN with the stream's data frames.
+	_, err := writeFrameInternal(s.sess, f, timer.C, nil, CLSDATA) // Order FIN with the stream's data frames.
 	s.sess.streamClosed(s.id)
 	return err
 }
@@ -958,7 +972,12 @@ func (s *Stream) SetDeadline(t time.Time) error {
 
 // sessionClose closes the stream when its session shuts down.
 func (s *stream) sessionClose() {
-	s.forcedClose.Store(true)
+	if !s.forcedClose.Swap(true) {
+		close(s.forcedDone)
+	}
+	if !s.isWriteClosed.Swap(true) {
+		close(s.writeDone)
+	}
 	if s.isClosed.Swap(true) {
 		return
 	}

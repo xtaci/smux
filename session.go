@@ -85,10 +85,49 @@ var (
 
 // writeRequest represents a frame waiting to be written by sendLoop.
 type writeRequest struct {
-	class  CLASSID
-	frame  Frame
-	seq    uint32
-	result chan writeResult
+	class   CLASSID
+	frame   Frame
+	seq     uint32
+	result  chan writeResult
+	buf     *[]byte
+	hasSlot bool
+	cancel  <-chan struct{}
+}
+
+func writePayloadSlots(config *Config) int {
+	recvBuf := DefaultConfig().MaxReceiveBuffer
+	frameSize := DefaultConfig().MaxFrameSize
+	if config != nil {
+		if config.MaxReceiveBuffer > 0 {
+			recvBuf = config.MaxReceiveBuffer
+		}
+		if config.MaxFrameSize > 0 {
+			frameSize = config.MaxFrameSize
+		}
+	}
+	return min(max(recvBuf/frameSize, 1), maxShaperSize/2)
+}
+
+func acquireWriteSlot[T any](s *Session, deadline <-chan T, cancel <-chan struct{}) error {
+	select {
+	case s.writeSlots <- struct{}{}:
+		if err := writeTerminalError(s, cancel); err != nil {
+			<-s.writeSlots
+			return err
+		}
+		select {
+		case <-deadline:
+			<-s.writeSlots
+			return resolveWriteError(s, cancel)
+		default:
+		}
+		return nil
+	case <-s.done:
+	case <-s.writeDone:
+	case <-cancel:
+	case <-deadline:
+	}
+	return resolveWriteError(s, cancel)
 }
 
 // writeResult records the payload bytes written and any resulting error.
@@ -123,8 +162,9 @@ type Session struct {
 	acceptCh       chan *stream
 	acceptDeadline *deadline.Deadline // deadline for Accept()
 
-	activeCall     *libsync.Quit     // tracks in-flight write requests during shutdown
-	requestID      atomic.Uint32     // Monotonic increasing write request ID
+	activeCall     *libsync.Quit // tracks in-flight write requests during shutdown
+	requestID      atomic.Uint32 // Monotonic increasing write request ID
+	writeSlots     chan struct{}
 	shaper         chan writeRequest // a shaper for writing
 	sq             *shaperQueue
 	shaperDone     chan struct{}
@@ -143,6 +183,7 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 	s.bucket.Store(int32(config.MaxReceiveBuffer))
 	s.bucketNotify = make(chan struct{}, 1)
 	s.activeCall = libsync.NewQuit()
+	s.writeSlots = make(chan struct{}, writePayloadSlots(config))
 	s.shaper = make(chan writeRequest, maxShaperSize)
 	s.readDone = make(chan struct{})
 	s.writeDone = make(chan struct{})
@@ -612,7 +653,7 @@ func (s *Session) timerLoop() {
 	for {
 		select {
 		case <-ping.C:
-			writeFrameInternal(s, newFrame(byte(s.config.Version), cmdNOP, 0), ping.C, CLSCTRL)
+			writeFrameInternal(s, newFrame(byte(s.config.Version), cmdNOP, 0), ping.C, nil, CLSCTRL)
 			s.notifyBucket() // Wake recvLoop in case it is waiting for capacity.
 		case <-timeout.C:
 			if s.active.CompareAndSwap(true, false) {
@@ -676,6 +717,17 @@ SHAPER_LOOP:
 	close(s.shaperDone)
 }
 
+func (s *Session) releaseWritePayload(req *writeRequest) {
+	if req.buf != nil {
+		free(req.buf)
+		req.buf = nil
+	}
+	if req.hasSlot {
+		<-s.writeSlots
+		req.hasSlot = false
+	}
+}
+
 // discardPendingWrites returns writeResult channels to the pool after discarding pending write requests.
 // It is called only after activeCall.Wait, when no in-flight writeFrameInternal
 // call can still receive a result from these requests.
@@ -683,6 +735,7 @@ func (s *Session) discardPendingWrites() {
 	for {
 		select {
 		case req := <-s.shaper:
+			s.releaseWritePayload(&req)
 			resultChanPool.Put(req.result)
 		default:
 			goto drain_queue
@@ -696,6 +749,7 @@ drain_queue:
 			return
 		}
 
+		s.releaseWritePayload(&req)
 		resultChanPool.Put(req.result)
 	}
 }
@@ -749,9 +803,17 @@ EVENT_LOOP:
 					goto EVENT_LOOP
 				}
 
+				select {
+				case <-request.cancel:
+					s.releaseWritePayload(&request)
+					continue
+				default:
+				}
+
+				payloadLen := len(request.frame.data)
 				buf[0] = request.frame.ver
 				buf[1] = request.frame.cmd
-				binary.LittleEndian.PutUint16(buf[2:], uint16(len(request.frame.data)))
+				binary.LittleEndian.PutUint16(buf[2:], uint16(payloadLen))
 				binary.LittleEndian.PutUint32(buf[4:], request.frame.sid)
 
 				// Write the header and payload separately when supported.
@@ -759,11 +821,13 @@ EVENT_LOOP:
 					vec[0] = buf[:headerSize]
 					vec[1] = request.frame.data
 					n, err = bw.WriteBuffers(vec)
+					vec[1] = nil
 				} else {
 					copy(buf[headerSize:], request.frame.data)
-					n, err = s.conn.Write(buf[:headerSize+len(request.frame.data)])
+					n, err = s.conn.Write(buf[:headerSize+payloadLen])
 				}
-				if err == nil && n != headerSize+len(request.frame.data) {
+				s.releaseWritePayload(&request)
+				if err == nil && n != headerSize+payloadLen {
 					err = io.ErrShortWrite
 				}
 
@@ -792,93 +856,138 @@ func (s *Session) writeControlFrame(f Frame) (n int, err error) {
 	timer := time.NewTimer(openCloseTimeout)
 	defer timer.Stop()
 
-	return writeFrameInternal(s, f, timer.C, CLSCTRL)
+	return writeFrameInternal(s, f, timer.C, nil, CLSCTRL)
 }
 
-// sendWriteRequest queues a frame before deadline, session shutdown, or a
-// connection write error.
-func sendWriteRequest[T any](s *Session, req writeRequest, deadline <-chan T) error {
+func writeTerminalError(s *Session, cancel <-chan struct{}) error {
+	if s.IsClosed() {
+		return io.ErrClosedPipe
+	}
+
+	select {
+	case <-cancel:
+		return io.ErrClosedPipe
+	default:
+	}
+
+	if s.writeClosed.Load() {
+		return s.writeErr
+	}
+
+	return nil
+}
+
+func resolveWriteError(s *Session, cancel <-chan struct{}) error {
+	if err := writeTerminalError(s, cancel); err != nil {
+		return err
+	}
+
+	return ErrTimeout
+}
+
+func sendWriteRequest[T any](s *Session, req writeRequest, deadline <-chan T, cancel <-chan struct{}) error {
 	select {
 	case s.shaper <- req:
 		return nil
 	case <-s.done:
-		return io.ErrClosedPipe
 	case <-s.writeDone:
-		if s.IsClosed() {
-			return io.ErrClosedPipe
-		}
-
-		return s.writeErr
+	case <-cancel:
 	case <-deadline:
-		if s.IsClosed() {
-			return io.ErrClosedPipe
-		}
-
-		if s.writeClosed.Load() {
-			return s.writeErr
-		}
-
-		return ErrTimeout
 	}
+
+	return resolveWriteError(s, cancel)
 }
 
-// writeFrameInternal queues a frame and waits for its write result or deadline.
-func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, class CLASSID) (n int, err error) {
-	if s.IsClosed() {
-		return 0, io.ErrClosedPipe
-	}
+func writeFrameInternal[T any](s *Session, f Frame, deadline <-chan T, cancel <-chan struct{}, class CLASSID) (n int, err error) {
+	n, _, err = writeFrameEnqueued(s, f, deadline, cancel, class)
+	return n, err
+}
 
-	if s.writeClosed.Load() {
-		return 0, s.writeErr
+func writeFrameEnqueued[T any](s *Session, f Frame, deadline <-chan T, cancel <-chan struct{}, class CLASSID) (n int, enqueued bool, err error) {
+	if err := writeTerminalError(s, cancel); err != nil {
+		return 0, false, err
+	}
+	select {
+	case <-deadline:
+		return 0, false, resolveWriteError(s, cancel)
+	default:
 	}
 
 	if !s.activeCall.Add(1) {
-		if s.IsClosed() {
-			return 0, io.ErrClosedPipe
+		if err := writeTerminalError(s, cancel); err != nil {
+			return 0, false, err
 		}
 
-		return 0, s.writeErr
+		return 0, false, s.writeErr
 	}
 	defer s.activeCall.Done()
+
+	hasSlot := false
+	if len(f.data) > 0 && class == CLSDATA && s.writeSlots != nil {
+		if err := acquireWriteSlot(s, deadline, cancel); err != nil {
+			return 0, false, err
+		}
+		hasSlot = true
+	}
+
+	var pbuf *[]byte
+	if len(f.data) > 0 {
+		if p := malloc(len(f.data)); p != nil {
+			copy(*p, f.data)
+			f.data = *p
+			pbuf = p
+		} else {
+			data := make([]byte, len(f.data))
+			copy(data, f.data)
+			f.data = data
+		}
+	}
 
 	// Reuse a result channel to avoid allocating one for every frame.
 	resultCh := resultChanPool.Get().(chan writeResult)
 
-	err = sendWriteRequest(
-		s,
-		writeRequest{
-			class:  class,
-			frame:  f,
-			seq:    s.requestID.Add(1),
-			result: resultCh,
-		},
-		deadline,
-	)
-	if err != nil {
-		goto recycle
+	req := writeRequest{
+		class:   class,
+		frame:   f,
+		seq:     s.requestID.Add(1),
+		result:  resultCh,
+		buf:     pbuf,
+		hasSlot: hasSlot,
+		cancel:  cancel,
 	}
 
-	select {
-	case result := <-resultCh:
-		n, err = result.n, result.err
+	var result writeResult
+	err = sendWriteRequest(s, req, deadline, cancel)
+	if err != nil {
+		s.releaseWritePayload(&req)
 		goto recycle
+	}
+	enqueued = true
+
+	select {
+	case result = <-resultCh:
+		goto consume
 	case <-s.done:
 	case <-s.writeDone:
+	case <-cancel:
 	case <-deadline:
 	}
 
-	if s.IsClosed() {
-		return 0, io.ErrClosedPipe
-	}
-
-	if s.writeClosed.Load() {
-		return 0, s.writeErr
+	select {
+	case result = <-resultCh:
+		goto consume
+	default:
 	}
 
 	// sendLoop may still deliver this request's result; keep the channel
 	// out of the pool to prevent another request from reusing it.
-	return 0, ErrTimeout
+	return 0, true, resolveWriteError(s, cancel)
 
+consume:
+	n, err = result.n, result.err
+	if terr := writeTerminalError(s, cancel); terr != nil {
+		err = terr
+	}
 recycle:
 	resultChanPool.Put(resultCh)
 	return
