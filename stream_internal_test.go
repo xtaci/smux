@@ -69,9 +69,7 @@ func TestStreamWriteToReturnsForcedClose(t *testing.T) {
 			s := newUnitTestStream()
 			s.sess.config.Version = version
 			s.fin()
-			if !s.isWriteClosed.Swap(true) {
-				close(s.writeDone)
-			}
+			s.write.Close()
 			s.tryHalfCloseCleanup()
 			if err := s.Close(); err != io.ErrClosedPipe {
 				t.Fatalf("Close error = %v; want %v", err, io.ErrClosedPipe)
@@ -148,9 +146,10 @@ func TestSessionCloseDrainsPendingWriteRequests(t *testing.T) {
 	for range 32 {
 		frame := newFrame(byte(cfg.Version), cmdPSH, 1)
 		frame.data = make([]byte, cfg.MaxFrameSize)
-		sess.shaper <- writeRequest{
+		sess.shaper <- &writeRequest{
 			class:  CLSDATA,
 			frame:  frame,
+			ready:  make(chan struct{}, 1),
 			result: make(chan writeResult, 1),
 		}
 	}
@@ -204,14 +203,11 @@ type shortWriteBuffersConn struct {
 	writeCalls atomic.Int32
 }
 
-func (c *shortWriteBuffersConn) WriteBuffers(v [][]byte) (int, error) {
+func (c *shortWriteBuffersConn) Write(p []byte) (int, error) {
 	c.writeCalls.Add(1)
-	total := 0
-	for _, b := range v {
-		total += len(b)
-	}
-	if c.writeN > total {
-		return total, c.writeErr
+	n := len(p)
+	if c.writeN > n {
+		return n, c.writeErr
 	}
 	if c.writeN < 0 {
 		return 0, c.writeErr
@@ -234,8 +230,9 @@ func TestSocketWriteErrorDrainsPendingWriteRequests(t *testing.T) {
 		err:     writeErr,
 	}
 	sess := newSession(cfg, wrapped, true)
-	sess.shaper <- writeRequest{
+	sess.shaper <- &writeRequest{
 		frame:  newFrame(byte(cfg.Version), cmdPSH, 1),
+		ready:  make(chan struct{}, 1),
 		result: make(chan writeResult, 1),
 	}
 	select {
@@ -247,9 +244,10 @@ func TestSocketWriteErrorDrainsPendingWriteRequests(t *testing.T) {
 	for range 32 {
 		frame := newFrame(byte(cfg.Version), cmdPSH, 1)
 		frame.data = make([]byte, cfg.MaxFrameSize)
-		sess.shaper <- writeRequest{
+		sess.shaper <- &writeRequest{
 			class:  CLSDATA,
 			frame:  frame,
+			ready:  make(chan struct{}, 1),
 			result: make(chan writeResult, 1),
 		}
 	}
@@ -283,7 +281,7 @@ func TestWriteFrameInternalShortWriteReturnsError(t *testing.T) {
 
 	frame := newFrame(byte(cfg.Version), cmdPSH, 1)
 	frame.data = []byte("payload")
-	n, err := writeFrameInternal[struct{}](sess, frame, nil, CLSDATA)
+	n, err := sess.writeFrameInternal(CLSDATA, frame, nil)
 	if err != io.ErrShortWrite {
 		t.Fatalf("writeFrameInternal error = %v; want %v", err, io.ErrShortWrite)
 	}
@@ -313,7 +311,7 @@ func TestWriteFrameInternalShortWriteFromWriteBuffersReturnsError(t *testing.T) 
 
 	frame := newFrame(byte(cfg.Version), cmdPSH, 1)
 	frame.data = []byte("payload")
-	n, err := writeFrameInternal[struct{}](sess, frame, nil, CLSDATA)
+	n, err := sess.writeFrameInternal(CLSDATA, frame, nil)
 	if err != io.ErrShortWrite {
 		t.Fatalf("writeFrameInternal error = %v; want %v", err, io.ErrShortWrite)
 	}
@@ -348,7 +346,7 @@ func TestWriteFrameInternalWriteBuffersErrorPreserved(t *testing.T) {
 
 	frame := newFrame(byte(cfg.Version), cmdPSH, 1)
 	frame.data = []byte("payload")
-	if _, err := writeFrameInternal[struct{}](sess, frame, nil, CLSDATA); err != wantErr {
+	if _, err := sess.writeFrameInternal(CLSDATA, frame, nil); err != wantErr {
 		t.Fatalf("writeFrameInternal error = %v; want %v", err, wantErr)
 	}
 }
@@ -418,9 +416,7 @@ func TestStreamWaitReadHalfCloseWithBufferedData(t *testing.T) {
 	s.pushBytes(&buf)
 
 	s.fin()
-	if !s.isWriteClosed.Swap(true) {
-		close(s.writeDone)
-	}
+	s.write.Close()
 	s.tryHalfCloseCleanup()
 
 	if err := s.waitRead(); err != nil {
@@ -431,9 +427,7 @@ func TestStreamWaitReadHalfCloseWithBufferedData(t *testing.T) {
 func TestStreamWaitReadHalfCloseDrainedEOF(t *testing.T) {
 	s := newUnitTestStream()
 	s.fin()
-	if !s.isWriteClosed.Swap(true) {
-		close(s.writeDone)
-	}
+	s.write.Close()
 	s.tryHalfCloseCleanup()
 
 	if err := s.waitRead(); err != io.EOF {
@@ -518,8 +512,8 @@ func TestStreamSetDeadlineWakesUp(t *testing.T) {
 
 func TestStreamWaitReadClosed(t *testing.T) {
 	s := newUnitTestStream()
-	s.forcedClose.Store(true)
-	close(s.done)
+	s.close.Close()
+	s.both.Close()
 	if err := s.waitRead(); err != io.ErrClosedPipe {
 		t.Fatalf("expected io.ErrClosedPipe, got %v", err)
 	}
@@ -581,7 +575,7 @@ func newUnitTestStreamV2() *stream {
 
 func TestWriteV2ClosedPipe(t *testing.T) {
 	s := newUnitTestStreamV2()
-	close(s.writeDone)
+	s.write.Close()
 
 	if _, err := s.writeV2([]byte("x")); err != io.ErrClosedPipe {
 		t.Fatalf("expected io.ErrClosedPipe, got %v", err)

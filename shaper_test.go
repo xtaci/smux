@@ -32,11 +32,11 @@ import (
 )
 
 func TestShaper(t *testing.T) {
-	w1 := writeRequest{seq: 1}
-	w2 := writeRequest{seq: 2}
-	w3 := writeRequest{seq: 3}
-	w4 := writeRequest{seq: 4}
-	w5 := writeRequest{seq: 5}
+	w1 := &writeRequest{seq: 1}
+	w2 := &writeRequest{seq: 2}
+	w3 := &writeRequest{seq: 3}
+	w4 := &writeRequest{seq: 4}
+	w5 := &writeRequest{seq: 5}
 
 	var reqs shaperHeap
 	heap.Push(&reqs, w5)
@@ -50,7 +50,7 @@ func TestShaper(t *testing.T) {
 		if len(reqs) == 0 {
 			t.Fatalf("heap empty before sequence %d", want)
 		}
-		w := heap.Pop(&reqs).(writeRequest)
+		w := heap.Pop(&reqs).(*writeRequest)
 		if w.seq != want {
 			t.Fatalf("heap popped sequence %d; want %d", w.seq, want)
 		}
@@ -61,13 +61,13 @@ func TestShaper(t *testing.T) {
 }
 
 func TestShaper2(t *testing.T) {
-	w1 := writeRequest{class: CLSDATA, seq: 1} // stream 0
-	w2 := writeRequest{class: CLSDATA, seq: 2}
-	w3 := writeRequest{class: CLSDATA, seq: 3}
-	w4 := writeRequest{class: CLSDATA, seq: 4}
-	w5 := writeRequest{class: CLSDATA, seq: 5}
-	w6 := writeRequest{class: CLSCTRL, seq: 6, frame: Frame{sid: 10}} // ctrl 1
-	w7 := writeRequest{class: CLSCTRL, seq: 7, frame: Frame{sid: 11}} // ctrl 2
+	w1 := &writeRequest{class: CLSDATA, seq: 1} // stream 0
+	w2 := &writeRequest{class: CLSDATA, seq: 2}
+	w3 := &writeRequest{class: CLSDATA, seq: 3}
+	w4 := &writeRequest{class: CLSDATA, seq: 4}
+	w5 := &writeRequest{class: CLSDATA, seq: 5}
+	w6 := &writeRequest{class: CLSCTRL, seq: 6, frame: Frame{sid: 10}} // ctrl 1
+	w7 := &writeRequest{class: CLSCTRL, seq: 7, frame: Frame{sid: 11}} // ctrl 2
 
 	var reqs shaperHeap
 	heap.Push(&reqs, w6)
@@ -83,7 +83,7 @@ func TestShaper2(t *testing.T) {
 		if len(reqs) == 0 {
 			t.Fatalf("heap empty before sequence %d", want)
 		}
-		w := heap.Pop(&reqs).(writeRequest)
+		w := heap.Pop(&reqs).(*writeRequest)
 		if w.seq != want {
 			t.Fatalf("heap popped sequence %d; want %d", w.seq, want)
 		}
@@ -102,7 +102,7 @@ func TestShaperQueueFairness(t *testing.T) {
 
 	for sid := range streams {
 		for seq := range requestsPerStream {
-			sq.Push(writeRequest{
+			sq.Push(&writeRequest{
 				frame: Frame{sid: uint32(sid)},
 				seq:   uint32(seq),
 			})
@@ -146,7 +146,7 @@ func TestShaperQueueConcurrentStress(t *testing.T) {
 			defer producers.Done()
 			<-start
 			for seq := range requestsPerStream {
-				sq.Push(writeRequest{
+				sq.Push(&writeRequest{
 					frame: Frame{sid: uint32(sid)},
 					seq:   uint32(seq),
 				})
@@ -206,8 +206,8 @@ func TestShaperQueue_PopBoundary(t *testing.T) {
 
 	// 2. Single Stream Lifecycle
 	// Push 2 items to Stream 10
-	sq.Push(writeRequest{frame: Frame{sid: 10}, seq: 1})
-	sq.Push(writeRequest{frame: Frame{sid: 10}, seq: 2})
+	sq.Push(&writeRequest{frame: Frame{sid: 10}, seq: 1})
+	sq.Push(&writeRequest{frame: Frame{sid: 10}, seq: 2})
 
 	if sq.Len() != 2 {
 		t.Fatalf("Expected len 2, got %d", sq.Len())
@@ -259,10 +259,10 @@ func TestShaperQueue_MultiStreamRemoval(t *testing.T) {
 	// NewShaperQueue appends to list.
 	// Order in list: 10, 20, 30
 
-	sq.Push(writeRequest{frame: Frame{sid: 10}, seq: 1})
-	sq.Push(writeRequest{frame: Frame{sid: 20}, seq: 1})
-	sq.Push(writeRequest{frame: Frame{sid: 20}, seq: 2})
-	sq.Push(writeRequest{frame: Frame{sid: 30}, seq: 1})
+	sq.Push(&writeRequest{frame: Frame{sid: 10}, seq: 1})
+	sq.Push(&writeRequest{frame: Frame{sid: 20}, seq: 1})
+	sq.Push(&writeRequest{frame: Frame{sid: 20}, seq: 2})
+	sq.Push(&writeRequest{frame: Frame{sid: 30}, seq: 1})
 
 	// Current List: [10, 20, 30]
 	// Next: 10
@@ -323,7 +323,7 @@ func TestShaperHeap_MemoryLeak(t *testing.T) {
 	h := &shaperHeap{}
 	heap.Init(h)
 
-	req := writeRequest{frame: Frame{sid: 1, data: make([]byte, 100)}}
+	req := &writeRequest{frame: Frame{sid: 1, data: make([]byte, 100)}}
 	heap.Push(h, req)
 
 	if h.Len() != 1 {
@@ -331,7 +331,7 @@ func TestShaperHeap_MemoryLeak(t *testing.T) {
 	}
 	backing := *h
 
-	popped := heap.Pop(h).(writeRequest)
+	popped := heap.Pop(h).(*writeRequest)
 	if popped.frame.sid != 1 {
 		t.Fatal("Incorrect popped item")
 	}
@@ -345,7 +345,7 @@ func TestShaperHeap_MemoryLeak(t *testing.T) {
 	if popped.frame.data[0] != req.frame.data[0] {
 		t.Fatal("popped request payload unexpectedly changed")
 	}
-	if backing[0].frame.data != nil || backing[0].frame.sid != 0 {
+	if backing[0] != nil {
 		t.Fatal("heap retained a reference to the popped request")
 	}
 }
@@ -355,7 +355,7 @@ func TestShaperIsEmpty(t *testing.T) {
 	if !sq.IsEmpty() {
 		t.Fatal("ShaperQueue should be empty")
 	}
-	sq.Push(writeRequest{
+	sq.Push(&writeRequest{
 		frame: newFrame(1, cmdPSH, 1),
 	})
 	if sq.IsEmpty() {

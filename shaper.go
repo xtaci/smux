@@ -37,7 +37,7 @@ func _itimediff(later, earlier uint32) int32 {
 
 // shaperHeap is a min-heap of writeRequests ordered by class, then by sequence
 // number within each class.
-type shaperHeap []writeRequest
+type shaperHeap []*writeRequest
 
 // Len returns the number of requests in the heap.
 func (h shaperHeap) Len() int { return len(h) }
@@ -55,14 +55,14 @@ func (h shaperHeap) Less(i, j int) bool {
 func (h shaperHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
 
 // Push adds a write request to the heap.
-func (h *shaperHeap) Push(x any) { *h = append(*h, x.(writeRequest)) }
+func (h *shaperHeap) Push(x any) { *h = append(*h, x.(*writeRequest)) }
 
 // Pop removes and returns the request with the highest priority.
 func (h *shaperHeap) Pop() any {
 	old := *h
 	n := len(old)
 	x := old[n-1]
-	old[n-1] = writeRequest{} // avoid memory leak
+	old[n-1] = nil // avoid memory leak
 	*h = old[0 : n-1]
 	return x
 }
@@ -93,7 +93,7 @@ func NewShaperQueue() *shaperQueue {
 }
 
 // Push adds a write request to its stream's priority heap.
-func (sq *shaperQueue) Push(req writeRequest) {
+func (sq *shaperQueue) Push(req *writeRequest) {
 	sq.mu.Lock()
 	defer sq.mu.Unlock()
 
@@ -117,13 +117,13 @@ func (sq *shaperQueue) Push(req writeRequest) {
 }
 
 // Pop returns the next request in round-robin stream order, or false if empty.
-func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
+func (sq *shaperQueue) Pop() (req *writeRequest, ok bool) {
 	sq.mu.Lock()
 	defer sq.mu.Unlock()
 
 	// if there are no streams, return false
 	if sq.next == nil || sq.count.Load() == 0 {
-		return writeRequest{}, false
+		return nil, false
 	}
 
 	// get the starting index for round-robin.
@@ -137,7 +137,7 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 
 		if h.Len() > 0 {
 			// pop the top request from the heap
-			req := heap.Pop(h).(writeRequest)
+			req := heap.Pop(h).(*writeRequest)
 			sq.count.Add(-1)
 
 			// update next pointer for round-robin
@@ -173,7 +173,7 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 	}
 
 	// no requests found in any stream
-	return writeRequest{}, false
+	return nil, false
 }
 
 // IsEmpty reports whether the queue contains any write requests.

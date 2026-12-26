@@ -498,7 +498,7 @@ func TestHalfClosePreservesUnreadData(t *testing.T) {
 
 						if !localFirst {
 							select {
-							case <-serverStream.readDone:
+							case <-serverStream.read.done:
 							case <-time.After(5 * time.Second):
 								t.Fatal("timed out waiting for peer FIN")
 							}
@@ -509,12 +509,12 @@ func TestHalfClosePreservesUnreadData(t *testing.T) {
 
 						if closeUnread {
 							select {
-							case <-serverStream.readDone:
+							case <-serverStream.read.done:
 							case <-time.After(5 * time.Second):
 								t.Fatal("timed out waiting for peer FIN")
 							}
 							select {
-							case <-serverStream.done:
+							case <-serverStream.both.done:
 							case <-time.After(5 * time.Second):
 								t.Fatal("timed out waiting for half-close cleanup")
 							}

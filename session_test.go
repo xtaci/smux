@@ -913,7 +913,7 @@ func TestWriteFrameInternal(t *testing.T) {
 		timer := time.NewTimer(session.config.KeepAliveTimeout)
 		defer timer.Stop()
 
-		writeFrameInternal(session, f, timer.C, CLSDATA)
+		session.writeFrameInternal(CLSDATA, f, timer.C)
 	}
 
 	// random cmds
@@ -929,14 +929,14 @@ func TestWriteFrameInternal(t *testing.T) {
 		timer := time.NewTimer(session.config.KeepAliveTimeout)
 		defer timer.Stop()
 
-		writeFrameInternal(session, f, timer.C, CLSDATA)
+		session.writeFrameInternal(CLSDATA, f, timer.C)
 	}
 	//deadline occur
 	{
 		c := make(chan time.Time)
 		close(c)
 		f := newFrame(1, allcmds[rand.Int()%len(allcmds)], rand.Uint32())
-		_, err := writeFrameInternal(session, f, c, CLSDATA)
+		_, err := session.writeFrameInternal(CLSDATA, f, c)
 		if !strings.Contains(err.Error(), "timeout") {
 			t.Fatal("write frame with deadline failed", err)
 		}
@@ -961,7 +961,7 @@ func TestWriteFrameInternal(t *testing.T) {
 			time.Sleep(time.Second)
 			close(c)
 		}()
-		_, err = writeFrameInternal(session, f, c, CLSDATA)
+		_, err = session.writeFrameInternal(CLSDATA, f, c)
 		if !strings.Contains(err.Error(), "closed pipe") {
 			t.Fatal("write frame with to closed conn failed", err)
 		}
@@ -1296,12 +1296,12 @@ func BenchmarkAcceptClose(b *testing.B) {
 	}
 	defer stop()
 	session, _ := Client(cli, nil)
-	for i := 0; i < b.N; i++ {
-		if stream, err := session.OpenStream(); err == nil {
-			stream.Close()
-		} else {
+	for b.Loop() {
+		stream, err := session.OpenStream()
+		if err != nil {
 			b.Fatal(err)
 		}
+		stream.Close()
 	}
 }
 func BenchmarkConnSmux(b *testing.B) {

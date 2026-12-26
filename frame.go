@@ -66,6 +66,22 @@ type Frame struct {
 	data []byte // payload
 }
 
+// pack encodes the frame into a byte slice and releases its resources.
+func (f *Frame) pack(p []byte) int {
+	defer f.free()
+
+	p[0] = f.ver
+	p[1] = f.cmd
+	binary.LittleEndian.PutUint16(p[2:4], uint16(len(f.data)))
+	binary.LittleEndian.PutUint32(p[4:8], f.sid)
+	return 8 + copy(p[8:], f.data)
+}
+
+// free releases the frame's resources.
+func (f *Frame) free() {
+	f.data = nil
+}
+
 // newFrame creates a frame with the given version, command, and stream ID.
 func newFrame(version byte, cmd byte, sid uint32) Frame {
 	return Frame{ver: version, cmd: cmd, sid: sid}
