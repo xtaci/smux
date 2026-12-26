@@ -158,6 +158,11 @@ func (sq *shaperQueue) Pop() (req writeRequest, ok bool) {
 				if sq.rrList.Len() == 0 {
 					sq.next = nil
 				}
+			} else {
+				// Busy streams are removed above and added at the end again, so
+				// a stream that keeps its place would fall behind next for as
+				// long as they are busy.
+				sq.rrList.MoveToBack(current)
 			}
 			return req, true
 		}
