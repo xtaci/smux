@@ -596,6 +596,66 @@ func TestWriteV2ConsumedError(t *testing.T) {
 	}
 }
 
+func TestWriteV2ConsumedErrorReportsWritten(t *testing.T) {
+	config := DefaultConfig()
+	config.Version = 2
+	clientConn, serverConn := net.Pipe()
+	clientSession, err := Client(clientConn, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+	serverSession, err := Server(serverConn, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+
+	clientStream, err := clientSession.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serverSession.AcceptStream(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Only two of the four bytes fit in the peer window, so Write blocks
+	// after a partial write until the peer reports consumption.
+	atomic.StoreUint32(&clientStream.peerWindow, 2)
+	type writeResult struct {
+		n   int
+		err error
+	}
+	done := make(chan writeResult, 1)
+	go func() {
+		n, err := clientStream.Write([]byte("data"))
+		done <- writeResult{n: n, err: err}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for clientStream.numWritten.Load() != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("numWritten = %d; want 2", clientStream.numWritten.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// A peer that claims to have consumed more than was sent is a protocol
+	// error, but the two bytes already written must still be reported.
+	clientStream.update(100, 2)
+	select {
+	case result := <-done:
+		if result.err != ErrConsumed {
+			t.Fatalf("expected ErrConsumed, got %v", result.err)
+		}
+		if result.n != 2 {
+			t.Fatalf("written = %d; want 2", result.n)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write did not return after bogus window update")
+	}
+}
+
 func TestWriteV2TimeoutWhenWindowZero(t *testing.T) {
 	s := newUnitTestStreamV2()
 	atomic.StoreUint32(&s.peerWindow, 0)
