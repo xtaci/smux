@@ -553,12 +553,21 @@ func (s *stream) writeToV2(w io.Writer) (n int64, err error) {
 
 // sendWindowUpdate reports the number of bytes consumed and the receive window to the peer.
 func (s *stream) sendWindowUpdate(consumed uint32) error {
+	// The peer will not send more data after FIN. Buffered data must remain
+	// readable even if the connection ended before the reader drained it.
+	if s.read.isClosed.Load() {
+		return nil
+	}
+
 	frame := newFrame(byte(s.sess.config.Version), cmdUPD, s.id)
 	var hdr updHeader
 	binary.LittleEndian.PutUint32(hdr[:], consumed)
 	binary.LittleEndian.PutUint32(hdr[4:], uint32(s.sess.config.MaxStreamBuffer))
 	frame.data = hdr[:]
 	_, err := s.writeFrameInternal(CLSCTRL, frame, &s.close, s.readDeadline) // Keep flow-control updates ahead of data frames.
+	if s.read.isClosed.Load() {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

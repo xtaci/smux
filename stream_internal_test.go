@@ -1012,9 +1012,9 @@ func TestStreamCloseUnblocksWriteWhenShaperFull(t *testing.T) {
 
 func TestStreamCloseUnblocksV2SendWindowUpdate(t *testing.T) {
 	for _, tc := range []struct {
-		name               string
-		writeTo, halfClose bool
-	}{{"Read", false, false}, {"WriteTo", true, false}, {"AfterNormalHalfClose", false, true}} {
+		name    string
+		writeTo bool
+	}{{"Read", false}, {"WriteTo", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			var wg sync.WaitGroup
 			clientSess, serverSess, gate := newGatedSessionPair(t, 2, &wg)
@@ -1024,18 +1024,7 @@ func TestStreamCloseUnblocksV2SendWindowUpdate(t *testing.T) {
 			if n, err := ss.Write(payload); err != nil || n != len(payload) {
 				t.Fatalf("server write = (%d, %v); want (%d, nil)", n, err, len(payload))
 			}
-			if tc.halfClose {
-				if err := ss.CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
-				waitSignal(t, cs.read.done, "peer FIN")
-				if err := cs.CloseWrite(); err != nil {
-					t.Fatal(err)
-				}
-				waitSignal(t, cs.GetDieCh(), "half-close done")
-			} else {
-				waitFor(t, "payload buffered", func() bool { return hasBufferedData(cs) })
-			}
+			waitFor(t, "payload buffered", func() bool { return hasBufferedData(cs) })
 
 			started := gate.BlockWrites()
 			readErrCh := goErr(&wg, func() error {
@@ -1047,14 +1036,6 @@ func TestStreamCloseUnblocksV2SendWindowUpdate(t *testing.T) {
 				return err
 			})
 			waitSignal(t, started, tc.name+" blocked in sendWindowUpdate")
-
-			if tc.halfClose {
-				if err := cs.Close(); err != io.ErrClosedPipe {
-					t.Fatalf("Close after half-close = %v; want %v", err, io.ErrClosedPipe)
-				}
-				assertRecvErr(t, readErrCh, 500*time.Millisecond, io.ErrClosedPipe, "Read")
-				return
-			}
 
 			closeErrCh := goErr(&wg, cs.Close)
 			waitSignal(t, cs.GetDieCh(), "stream done")
@@ -1077,37 +1058,6 @@ func TestSendWindowUpdatePreservesSessionWriteErrClosedPipe(t *testing.T) {
 		close(st.sess.writeDone)
 		if err := st.sendWindowUpdate(1); err != io.ErrClosedPipe {
 			t.Fatalf("sendWindowUpdate = %v; want %v", err, io.ErrClosedPipe)
-		}
-	})
-
-	t.Run("halfCloseRaceWithSessionWriteErr", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			err  error
-		}{{"closedPipe", io.ErrClosedPipe}, {"customErr", errors.New("broken pipe")}} {
-			t.Run(tc.name, func(t *testing.T) {
-				st := newUnitTestStreamV2()
-				st.sess.activeCall = libsync.NewQuit()
-				st.sess.shaper = make(chan *writeRequest)
-				buf := malloc(4)
-				copy(*buf, "data")
-				st.pushBytes(buf)
-
-				errCh := make(chan error, 1)
-				go func() { errCh <- st.sendWindowUpdate(1) }()
-
-				<-st.sess.shaper
-				st.fin()
-				st.write.Close()
-				st.sess.writeErr = tc.err
-				st.sess.writeClosed.Store(true)
-				close(st.sess.writeDone)
-				st.tryHalfCloseCleanup()
-
-				if err := <-errCh; err != tc.err {
-					t.Fatalf("sendWindowUpdate = %v; want %v", err, tc.err)
-				}
-			})
 		}
 	})
 }
@@ -1210,7 +1160,7 @@ func TestHalfCloseV2ReadPreservesSessionWriteError(t *testing.T) {
 	}
 	<-client.writeDone
 
-	if n, err := a.Read(make([]byte, 4)); n != 4 || err != failure {
+	if n, err := a.Read(make([]byte, 4)); n != 4 || err != nil {
 		t.Fatalf("Read after failed FIN = (%d, %v); want (4, %v)", n, err, failure)
 	}
 }
@@ -1286,7 +1236,7 @@ func TestWriteV2TimeoutDoesNotLeakSendWindow(t *testing.T) {
 
 	blockedPayload := make([]byte, frameSize)
 	for i := range 2 {
-		if err := csB.SetWriteDeadline(time.Now().Add(15*time.Millisecond)); err != nil {
+		if err := csB.SetWriteDeadline(time.Now().Add(15 * time.Millisecond)); err != nil {
 			t.Fatal(err)
 		}
 		if n, err := csB.Write(blockedPayload); n != 0 || err != ErrTimeout {
@@ -1577,7 +1527,7 @@ func TestSendWindowUpdateRetriesIncrAfterFailure(t *testing.T) {
 	blockerErr := goWrite(&wg, blocker, []byte("hold"))
 	waitSignal(t, started, "blocker Write stalled in sendLoop")
 
-	if err := cs.SetReadDeadline(time.Now().Add(20*time.Millisecond)); err != nil {
+	if err := cs.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
 	if n, err := cs.Read(buf[:10]); n != 10 || err != ErrTimeout {
@@ -1594,4 +1544,96 @@ func TestSendWindowUpdateRetriesIncrAfterFailure(t *testing.T) {
 		t.Fatalf("third Read = (%d, %v); want (1, nil)", n, err)
 	}
 	waitFor(t, "peerConsumed retries to 13", func() bool { return ss.peerConsumed.Load() == 13 })
+}
+
+// Buffered data sent before the peer's FIN must remain readable after the
+// connection ends, for both protocol versions and both reading methods.
+func TestReadFinishedStreamAfterConnectionEnds(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		for _, size := range []int{100, 60000} {
+			for _, method := range []string{"Read", "WriteTo"} {
+				for _, halfClose := range []bool{false, true} {
+					name := fmt.Sprintf("v%d/%d/%s/halfClose=%v", version, size, method, halfClose)
+					t.Run(name, func(t *testing.T) {
+						config := DefaultConfig()
+						config.Version = version
+						config.KeepAliveDisabled = true
+						a, b := net.Pipe()
+						server, err := Server(a, config)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer func() { _ = server.Close() }()
+						client, err := Client(b, config)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer func() { _ = client.Close() }()
+
+						receiver, err := client.OpenStream()
+						if err != nil {
+							t.Fatal(err)
+						}
+						sender, err := server.AcceptStream()
+						if err != nil {
+							t.Fatal(err)
+						}
+						payload := bytes.Repeat([]byte("smux"), size/4)
+						if _, err := sender.Write(payload); err != nil {
+							t.Fatal(err)
+						}
+						if halfClose {
+							err = sender.CloseWrite()
+						} else {
+							err = sender.Close()
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+
+						wait := func(ch <-chan struct{}, what string) {
+							t.Helper()
+							select {
+							case <-ch:
+							case <-time.After(5 * time.Second):
+								t.Fatalf("timed out waiting for %s", what)
+							}
+						}
+						wait(receiver.read.done, "peer FIN")
+						if err := server.Close(); err != nil {
+							t.Fatal(err)
+						}
+						wait(client.readDone, "connection end")
+
+						var got bytes.Buffer
+						if method == "WriteTo" {
+							n, err := receiver.WriteTo(&got)
+							if err != nil {
+								t.Errorf("WriteTo returned %d bytes and error %v", n, err)
+							}
+							if n != int64(len(payload)) {
+								t.Errorf("WriteTo returned %d bytes, want %d", n, len(payload))
+							}
+						} else {
+							buf := make([]byte, 512)
+							for {
+								n, err := receiver.Read(buf)
+								got.Write(buf[:n])
+								if err == io.EOF {
+									break
+								}
+								if err != nil {
+									t.Errorf("Read returned error %v after %d bytes", err, got.Len())
+									break
+								}
+							}
+						}
+						if !bytes.Equal(got.Bytes(), payload) {
+							t.Errorf("received %d bytes, want %d identical bytes", got.Len(), len(payload))
+						}
+					})
+				}
+			}
+		}
+	}
 }
