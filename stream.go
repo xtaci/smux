@@ -943,7 +943,7 @@ func (s *stream) writeV2(b []byte) (int, error) {
 		// invalid peer-consumed count.
 		inflight := int32(s.numWritten.Load() - s.peerConsumed.Load())
 		if inflight < 0 { // Reject an inconsistent peer-consumed count.
-			return 0, ErrConsumed
+			return written, ErrConsumed
 		}
 
 		// Compute remaining window space using the same modulo-2^32 counters.
