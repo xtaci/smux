@@ -571,7 +571,6 @@ RECV_LOOP:
 	// read it after they wake.
 	s.readErr = err
 	s.readClosed.Store(true)
-	close(s.readDone)
 
 	// No more SYN frames can arrive after this loop exits. Discard streams that
 	// were queued for acceptance but had not yet been received by the caller,
@@ -582,6 +581,7 @@ RECV_LOOP:
 		case stream := <-s.acceptCh:
 			s.streamClosed(stream.id)
 		default:
+			close(s.readDone)
 			return
 		}
 	}
