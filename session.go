@@ -80,6 +80,7 @@ type Session struct {
 	conn io.ReadWriteCloser
 
 	config           *Config
+	client           bool   // true for the client side, which allocates odd stream IDs
 	goAway           int32  // flag id exhausted
 	nextStreamID     uint32 // next stream identifier
 	nextStreamIDLock sync.Mutex
@@ -129,6 +130,7 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 	s.shaperDone = make(chan struct{})
 	s.sq = NewShaperQueue()
 
+	s.client = client
 	s.nextStreamID = 0
 	if client {
 		s.nextStreamID = 1
@@ -424,6 +426,14 @@ func (s *Session) readRecord() error {
 		// Open a new peer-initiated stream.
 
 		if hdr.Length() != 0 {
+			return ErrInvalidProtocol
+		}
+
+		// The client allocates odd stream IDs and the server even ones.
+		// A SYN carrying an ID from the local sequence can collide with a
+		// locally opened stream, delivering the peer's PSH/FIN frames to
+		// that stream instead of a new one.
+		if (sid&1 == 1) == s.client {
 			return ErrInvalidProtocol
 		}
 
