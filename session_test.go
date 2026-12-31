@@ -1769,3 +1769,58 @@ func TestOpenStreamReceivesDataSentRightAfterAccept(t *testing.T) {
 		})
 	}
 }
+
+// TestAcceptStreamCleansUpQueuedStreamOnDisconnect verifies that a stream
+// queued for acceptance when the peer disconnects does not stay registered
+// in the session (holding its receive-buffer tokens) after AcceptStream
+// reports the terminal read error instead of handing the stream out.
+func TestAcceptStreamCleansUpQueuedStreamOnDisconnect(t *testing.T) {
+	c1, c2 := net.Pipe()
+
+	config := DefaultConfig()
+	config.KeepAliveDisabled = true
+
+	client, err := Client(c1, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	server, err := Server(c2, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+
+	stream, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until the SYN and its payload are queued on the server, still
+	// unaccepted, so the payload holds receive-buffer tokens.
+	deadline := time.Now().Add(5 * time.Second)
+	for server.NumStreams() != 1 || server.bucket.Load() >= int32(config.MaxReceiveBuffer) {
+		if time.Now().After(deadline) {
+			t.Fatalf("stream not queued: streams=%d bucket=%d", server.NumStreams(), server.bucket.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Abruptly disconnect without accepting the queued stream.
+	c1.Close()
+	<-server.readDone
+
+	if _, err := server.AcceptStream(); err == nil {
+		t.Fatal("AcceptStream after disconnect: expected error, got nil")
+	}
+	if n := server.NumStreams(); n != 0 {
+		t.Errorf("NumStreams after disconnect = %d, want 0", n)
+	}
+	if bucket := server.bucket.Load(); bucket != int32(config.MaxReceiveBuffer) {
+		t.Errorf("receive bucket after disconnect = %d, want %d", bucket, config.MaxReceiveBuffer)
+	}
+}

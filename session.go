@@ -245,10 +245,15 @@ func (s *Session) AcceptStream() (*Stream, error) {
 	select {
 	case stream := <-s.acceptCh:
 		if s.IsClosed() {
+			// The stream was dequeued but will not be handed out, so
+			// unregister it and reclaim its receive tokens here; the
+			// recvLoop drain can no longer see it in the accept queue.
+			s.streamClosed(stream.id)
 			return nil, io.ErrClosedPipe
 		}
 
 		if s.readClosed.Load() {
+			s.streamClosed(stream.id)
 			return nil, s.readErr
 		}
 
@@ -569,10 +574,13 @@ RECV_LOOP:
 	close(s.readDone)
 
 	// No more SYN frames can arrive after this loop exits. Discard streams that
-	// were queued for acceptance but had not yet been received by the caller.
+	// were queued for acceptance but had not yet been received by the caller,
+	// unregistering each one so its buffered data returns its receive tokens
+	// instead of leaving an orphaned stream in the session map.
 	for {
 		select {
-		case <-s.acceptCh:
+		case stream := <-s.acceptCh:
+			s.streamClosed(stream.id)
 		default:
 			return
 		}
