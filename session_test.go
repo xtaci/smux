@@ -1824,3 +1824,43 @@ func TestAcceptStreamCleansUpQueuedStreamOnDisconnect(t *testing.T) {
 		t.Errorf("receive bucket after disconnect = %d, want %d", bucket, config.MaxReceiveBuffer)
 	}
 }
+
+func TestSessionRejectsSYNWithLocalStreamIDParity(t *testing.T) {
+	// Client allocates odd stream IDs and the server even ones (see the
+	// protocol description in README.md), so a SYN carrying an ID from the
+	// local sequence can collide with a locally opened stream: the peer's
+	// PSH/FIN frames would then be delivered to that stream.
+	for _, tc := range []struct {
+		name string
+		open func(io.ReadWriteCloser, *Config) (*Session, error)
+		sid  uint32
+	}{
+		{"server receives even SYN", Server, 2},
+		{"client receives odd SYN", Client, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localConn, peerConn := net.Pipe()
+			config := DefaultConfig()
+			config.KeepAliveDisabled = true
+			session, err := tc.open(localConn, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			defer peerConn.Close()
+
+			frame := make([]byte, headerSize)
+			frame[0] = byte(config.Version)
+			frame[1] = cmdSYN
+			binary.LittleEndian.PutUint32(frame[4:], tc.sid)
+			go peerConn.Write(frame)
+
+			if err := session.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := session.AcceptStream(); err != ErrInvalidProtocol {
+				t.Fatalf("AcceptStream error = %v; want ErrInvalidProtocol", err)
+			}
+		})
+	}
+}
